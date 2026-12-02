@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -31,6 +33,21 @@ func (s *memoryCredentials) Save(_ context.Context, tokens Tokens) error {
 	s.saves++
 	return nil
 }
+
+type identifiedCredentials struct {
+	*memoryCredentials
+	id string
+}
+
+func (s *identifiedCredentials) CredentialID() string { return s.id }
+
+type sliceCredentials []*memoryCredentials
+
+func (s sliceCredentials) Load(ctx context.Context) (Tokens, error) { return s[0].Load(ctx) }
+func (s sliceCredentials) Save(ctx context.Context, tokens Tokens) error {
+	return s[0].Save(ctx, tokens)
+}
+
 func TestDeviceFlowIsPrivateAndPollsAtProviderInterval(t *testing.T) {
 	polls := 0
 	client := &Client{HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -160,6 +177,130 @@ func TestRefreshRejectsAccountSwitchAndSerializesCredentialRotation(t *testing.T
 		t.Fatalf("concurrent requests raced refresh: %d %d", refreshes, store.saves)
 	}
 }
+
+func TestCredentialRefreshDoesNotWaitForOtherGrants(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	client := &Client{HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		if req.Form.Get("refresh_token") == "first-refresh" {
+			close(entered)
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+			return response(200, `{"access_token":"first-new","expires_in":3600}`), nil
+		}
+		return response(200, `{"access_token":"second-new","expires_in":3600}`), nil
+	})}}
+	firstStore := &identifiedCredentials{&memoryCredentials{tokens: Tokens{AccessToken: "first-old", RefreshToken: "first-refresh"}}, "first-grant"}
+	secondStore := &identifiedCredentials{&memoryCredentials{tokens: Tokens{AccessToken: "second-old", RefreshToken: "second-refresh"}}, "second-grant"}
+	first := make(chan error, 1)
+	go func() {
+		_, err := client.Credentials(ctx, "codex", firstStore)
+		first <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("first refresh did not reach transport: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := client.Credentials(ctx, "codex", secondStore)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if err != nil || secondStore.tokens.AccessToken != "second-new" || secondStore.saves != 1 {
+			t.Fatalf("second grant could not refresh independently: %+v %v", secondStore, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("second refresh waited for a different grant")
+	}
+	close(release)
+	if err := <-first; err != nil || firstStore.tokens.AccessToken != "first-new" || firstStore.saves != 1 {
+		t.Fatalf("first grant did not refresh after release: %+v %v", firstStore, err)
+	}
+}
+
+func TestCredentialRefreshSerializesWrappersAndCancelsWaiters(t *testing.T) {
+	for _, identified := range []bool{true, false} {
+		name := "noncomparable unnamed store"
+		if identified {
+			name = "wrappers sharing identified grant"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				entered, release := make(chan struct{}), make(chan struct{})
+				var releaseOnce sync.Once
+				finish := func() { releaseOnce.Do(func() { close(release) }) }
+				defer finish()
+				var refreshes atomic.Int32
+				client := &Client{HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if refreshes.Add(1) == 1 {
+						close(entered)
+					}
+					select {
+					case <-release:
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+					return response(200, `{"access_token":"new","refresh_token":"rotated","expires_in":3600}`), nil
+				})}}
+				shared := &memoryCredentials{tokens: Tokens{AccessToken: "old", RefreshToken: "original"}}
+				var firstStore, retryStore CredentialStore = sliceCredentials{shared}, sliceCredentials{shared}
+				if identified {
+					firstStore, retryStore = &identifiedCredentials{shared, "grant"}, &identifiedCredentials{shared, "grant"}
+				}
+				type result struct {
+					tokens Tokens
+					err    error
+				}
+				credentials := func(ctx context.Context, store CredentialStore) <-chan result {
+					done := make(chan result, 1)
+					go func() {
+						tokens, err := client.Credentials(ctx, "codex", store)
+						done <- result{tokens, err}
+					}()
+					return done
+				}
+				first := credentials(ctx, firstStore)
+				<-entered
+				cancelledCtx, cancelWaiter := context.WithCancel(ctx)
+				cancelled := credentials(cancelledCtx, retryStore)
+				retry := credentials(ctx, retryStore)
+				synctest.Wait()
+				if refreshes.Load() != 1 {
+					t.Fatal("wrappers for one credential refreshed it concurrently")
+				}
+				cancelWaiter()
+				if got := <-cancelled; !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("cancelled waiter returned %+v", got)
+				}
+				finish()
+				for _, result := range []<-chan result{first, retry} {
+					got := <-result
+					if got.err != nil || got.tokens.AccessToken != "new" || got.tokens.RefreshToken != "rotated" {
+						t.Fatalf("refresh waiter did not load the saved rotation: %+v", got)
+					}
+				}
+				if refreshes.Load() != 1 || shared.saves != 1 {
+					t.Fatalf("credential refreshed %d times and saved %d times", refreshes.Load(), shared.saves)
+				}
+			})
+		})
+	}
+}
+
 func TestAuthorizationRedirectAndCancellation(t *testing.T) {
 	calls := 0
 	client := &Client{HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {

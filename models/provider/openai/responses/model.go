@@ -76,7 +76,7 @@ func (m *Model) EstimateTokens(ctx context.Context, req astral.Request) (int, er
 }
 
 func (m *Model) Stream(ctx context.Context, req astral.Request, emit func(astral.ModelEvent)) (astral.Reply, error) {
-	body, err := m.requestBody(req, false)
+	body, err := m.executionBody(ctx, req, false)
 	if err != nil {
 		return astral.Reply{}, err
 	}
@@ -87,7 +87,7 @@ func (m *Model) PrepareExecution(ctx context.Context, req astral.Request) (astra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	body, err := m.requestBody(req, false, true)
+	body, err := m.executionBody(ctx, req, true)
 	if err != nil {
 		return nil, err
 	}

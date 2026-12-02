@@ -307,6 +307,112 @@ func TestCatalogConcurrentLookupsShareOneFetch(t *testing.T) {
 	}
 }
 
+type catalogLookupResult struct {
+	snapshot *catalogSnapshot
+	err      error
+}
+
+func loadCatalogAsync(ctx context.Context, catalog *ModelCatalog) <-chan catalogLookupResult {
+	done := make(chan catalogLookupResult, 1)
+	go func() {
+		snapshot, err := catalog.load(ctx)
+		done <- catalogLookupResult{snapshot, err}
+	}()
+	return done
+}
+
+func awaitCatalogLookup(t *testing.T, ctx context.Context, done <-chan catalogLookupResult) catalogLookupResult {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		t.Fatal("catalog lookup did not return:", ctx.Err())
+		return catalogLookupResult{}
+	}
+}
+
+func TestCatalogCancelledInitiatorLeavesColdRefreshAvailable(t *testing.T) {
+	var requests atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-release:
+			_, _ = w.Write([]byte(catalogFixture))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	catalog := NewModelCatalog("", server.Client())
+	catalog.url = server.URL
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	initiator, cancelInitiator := context.WithCancel(ctx)
+	defer cancelInitiator()
+	first := loadCatalogAsync(initiator, catalog)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("initial lookup did not start a public fetch")
+	}
+	cancelInitiator()
+	if result := awaitCatalogLookup(t, ctx, first); !errors.Is(result.err, context.Canceled) || result.snapshot != nil {
+		t.Fatalf("cancelled cold lookup returned %+v", result)
+	}
+	second := loadCatalogAsync(ctx, catalog)
+	unblock()
+	if result := awaitCatalogLookup(t, ctx, second); result.err != nil || result.snapshot == nil || requests.Load() != 1 {
+		t.Fatalf("later cold lookup did not reuse the public fetch: requests=%d result=%+v", requests.Load(), result)
+	}
+}
+
+func TestCatalogServesStaleSnapshotWhileRefreshing(t *testing.T) {
+	var requests atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write([]byte(catalogFixture))
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	catalog := NewModelCatalog("", server.Client())
+	now := time.Date(2026, 10, 23, 1, 0, 0, 0, time.UTC)
+	catalog.url, catalog.now = server.URL, func() time.Time { return now }
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	previous, err := catalog.load(ctx)
+	if err != nil || previous == nil {
+		t.Fatalf("could not seed a public snapshot: %v", err)
+	}
+	now = now.Add(25 * time.Hour)
+	refresh := loadCatalogAsync(ctx, catalog)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("expired snapshot did not trigger a public fetch")
+	}
+	if result := awaitCatalogLookup(t, ctx, loadCatalogAsync(ctx, catalog)); result.err != nil || result.snapshot != previous {
+		t.Fatalf("concurrent lookup did not return the previous snapshot: %+v", result)
+	}
+	unblock()
+	if result := awaitCatalogLookup(t, ctx, refresh); result.err != nil || result.snapshot == nil || !result.snapshot.FetchedAt.Equal(now) || requests.Load() != 2 {
+		t.Fatalf("initiating lookup did not receive the refreshed result: requests=%d result=%+v", requests.Load(), result)
+	}
+}
+
 func TestCatalogKeepsValidatedResponseWhenDiskCacheCannotBeWritten(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(catalogFixture))

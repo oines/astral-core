@@ -114,3 +114,17 @@ func WithClientRequestID(ctx context.Context, id string) context.Context {
 func WithRequestHeaders(ctx context.Context, headers map[string]string) context.Context {
 	return reqheaders.WithContext(ctx, headers)
 }
+
+type promptCacheKeyContext struct{}
+
+// WithPromptCacheKey sets an execution-only provider cache hint. It is never
+// part of the Core request or its durable history.
+func WithPromptCacheKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, promptCacheKeyContext{}, key)
+}
+
+// PromptCacheKey returns the execution hint, if one was provided.
+func PromptCacheKey(ctx context.Context) string {
+	key, _ := ctx.Value(promptCacheKeyContext{}).(string)
+	return key
+}

@@ -1,11 +1,13 @@
 package responses
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	astral "github.com/oines/astral-core"
+	"github.com/oines/astral-core/models"
 	"github.com/oines/astral-core/models/internal/client"
 )
 
@@ -17,6 +19,19 @@ func (m *Model) RequestBody(req astral.Request) (map[string]any, error) {
 		return nil, err
 	}
 	return m.requestBody(owned, false)
+}
+
+func (m *Model) executionBody(ctx context.Context, req astral.Request, prepared bool) (map[string]any, error) {
+	body, err := m.requestBody(req, false, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if m.client.Config.Codex {
+		if key := models.PromptCacheKey(ctx); key != "" {
+			body["prompt_cache_key"] = key
+		}
+	}
+	return body, nil
 }
 
 // requestBody only borrows caller-owned history during this synchronous build.
