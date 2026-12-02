@@ -74,7 +74,7 @@ func TestModelRoutesAndSessionHeaders(t *testing.T) {
 			t.Fatalf("route %s: %s %s %s %v", test.protocol, protocol, dialect, base, err)
 		}
 	}
-	if SessionHeaders("opencode-go", "s1")["X-Opencode-Session"] != "s1" || SessionHeaders("github-copilot", "s2")["X-Interaction-Id"] != "s2" || SessionHeaders("openai", "s3") != nil {
+	if SessionHeaders("opencode-go", "s1")["X-Opencode-Session"] != "s1" || SessionHeaders("github-copilot", "s2")["X-Interaction-Id"] != "s2" || SessionHeaders("openai", "s3") != nil || SessionHeaders("codex", "s4")["session_id"] != "s4" || SessionHeaders("codex", "") != nil {
 		t.Fatal("session metadata escaped provider")
 	}
 }

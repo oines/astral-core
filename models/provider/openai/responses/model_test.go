@@ -23,6 +23,73 @@ func request() astral.Request {
 	return astral.Request{ModelID: "profile:1", MaxOutputTokens: 1000, Messages: []astral.Message{astral.User("go")}}
 }
 
+func TestPromptCacheKeyIsUsedOnlyByCodexExecution(t *testing.T) {
+	const sessionID = "stable-codex-session"
+	for _, test := range []struct {
+		name  string
+		codex bool
+		key   string
+		want  string
+	}{
+		{"codex", true, sessionID, sessionID},
+		{"codex without a key", true, "", ""},
+		{"standard Responses", false, sessionID, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				expectedKey, _ := json.Marshal(test.want)
+				key, exists := body["prompt_cache_key"]
+				if test.want == "" && exists || test.want != "" && string(key) != string(expectedKey) {
+					t.Errorf("unexpected prompt_cache_key: %s", key)
+				}
+				if got := r.Header.Get("session_id"); got != test.want {
+					t.Errorf("session_id = %q, want %q", got, test.want)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp\",\"status\":\"completed\",\"output\":[{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n")
+			}))
+			defer server.Close()
+			streaming := true
+			cfg := config()
+			cfg.Codex, cfg.BaseURL, cfg.Streaming = test.codex, server.URL, &streaming
+			model, err := responses.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			streamCtx := t.Context()
+			if test.want != "" {
+				streamCtx = models.WithRequestHeaders(streamCtx, map[string]string{"session_id": sessionID})
+			}
+			ctx := models.WithPromptCacheKey(streamCtx, test.key)
+			req := request()
+			if err := model.ValidateRequest(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			body, err := model.RequestBody(req)
+			if _, exists := body["prompt_cache_key"]; err != nil || exists {
+				t.Fatalf("request inspection retained an execution hint: %v", err)
+			}
+			prepared, err := model.PrepareExecution(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			emit := func(astral.ModelEvent) {}
+			if _, err := prepared.Stream(streamCtx, emit); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := model.Stream(ctx, req, emit); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 var ordered = []json.RawMessage{
 	json.RawMessage(`{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"opaque-1","vendor_extra":{"counter":9007199254740993}}`),
 	json.RawMessage(`{"type":"function_call","id":"fc1","call_id":"c1","name":"lookup","arguments":"{\"q\":\"one\"}","status":"completed"}`),

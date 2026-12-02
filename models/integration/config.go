@@ -292,5 +292,8 @@ func SessionHeaders(presetID, id string) map[string]string {
 	if presetID == "github-copilot" {
 		return map[string]string{"X-Interaction-Id": id}
 	}
+	if presetID == "codex" && id != "" {
+		return map[string]string{"session_id": id}
+	}
 	return nil
 }

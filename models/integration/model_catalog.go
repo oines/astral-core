@@ -27,8 +27,15 @@ type ModelCatalog struct {
 	now       func() time.Time
 	loaded    bool
 	snapshot  *catalogSnapshot
+	refresh   *catalogRefresh
 	lastTry   time.Time
 	lastError error
+}
+
+type catalogRefresh struct {
+	done     chan struct{}
+	snapshot *catalogSnapshot
+	err      error
 }
 
 type catalogSnapshot struct {
@@ -64,7 +71,6 @@ func NewModelCatalog(cachePath string, client *http.Client) *ModelCatalog {
 
 func (c *ModelCatalog) load(ctx context.Context) (*catalogSnapshot, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.loaded {
 		c.loaded = true
 		if data, err := os.ReadFile(c.path); err == nil {
@@ -75,31 +81,58 @@ func (c *ModelCatalog) load(ctx context.Context) (*catalogSnapshot, error) {
 		}
 	}
 	now := c.now().UTC()
-	if c.snapshot != nil && now.Sub(c.snapshot.FetchedAt) < 24*time.Hour {
-		return c.snapshot, nil
+	cached := c.snapshot
+	if cached != nil && now.Sub(cached.FetchedAt) < 24*time.Hour {
+		c.mu.Unlock()
+		return cached, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return c.snapshot, err
+		c.mu.Unlock()
+		return cached, err
 	}
-	// A failed public refresh must not turn each model picker into a new retry.
-	if !c.lastTry.IsZero() && now.Sub(c.lastTry) < time.Minute {
-		return c.snapshot, c.lastError
+	refresh := c.refresh
+	if refresh == nil {
+		// A failed public refresh must not turn each model picker into a new retry.
+		if !c.lastTry.IsZero() && now.Sub(c.lastTry) < time.Minute {
+			err := c.lastError
+			c.mu.Unlock()
+			return cached, err
+		}
+		refresh = &catalogRefresh{done: make(chan struct{})}
+		c.refresh, c.lastTry = refresh, now
+		c.mu.Unlock()
+		go c.refreshCatalog(refresh, now)
+	} else {
+		c.mu.Unlock()
+		// The initiating lookup reports the refresh outcome. While it waits,
+		// other lookups may keep using the last validated snapshot.
+		if cached != nil {
+			return cached, nil
+		}
 	}
-	c.lastTry = now
-	snapshot, err := c.fetch(ctx, now)
+	select {
+	case <-refresh.done:
+		return refresh.snapshot, refresh.err
+	case <-ctx.Done():
+		return cached, ctx.Err()
+	}
+}
+
+func (c *ModelCatalog) refreshCatalog(refresh *catalogRefresh, at time.Time) {
+	// The public fetch has its own timeout and can finish for other callers
+	// after the initiating lookup is cancelled.
+	snapshot, err := c.fetch(context.Background(), at)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.lastError = err
 	// A validated response remains useful even if the optional disk cache is
 	// temporarily unwritable. Invalid/incomplete responses never get here.
 	if snapshot != nil {
 		c.snapshot = snapshot
 	}
-	if err != nil {
-		if ctx.Err() != nil {
-			c.lastTry = time.Time{}
-		}
-		return c.snapshot, err
-	}
-	return c.snapshot, nil
+	refresh.snapshot, refresh.err = c.snapshot, err
+	c.refresh = nil
+	close(refresh.done)
 }
 
 func (c *ModelCatalog) fetch(ctx context.Context, at time.Time) (*catalogSnapshot, error) {

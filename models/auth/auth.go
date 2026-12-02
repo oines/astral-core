@@ -30,6 +30,7 @@ const copilotClientID = "Ov23li8tweQw6odWQebz"
 type Client struct {
 	HTTPClient *http.Client
 	refreshMu  sync.Mutex
+	refreshing map[string]*credentialRefresh
 }
 
 // Flow contains opaque authorization protocol state; never expose DeviceCode
@@ -314,6 +315,9 @@ func (b *Client) Refresh(ctx context.Context, presetID string, tokens Tokens) (T
 
 // CredentialStore keeps tokens outside the SDK's session history. Implementations
 // should serialize updates when several clients share the same credential.
+// Every wrapper for an identifiable grant can implement CredentialID() string,
+// returning the same stable, non-secret ID within this Client. Stores without
+// an ID share the legacy refresh lock.
 type CredentialStore interface {
 	Load(context.Context) (Tokens, error)
 	Save(context.Context, Tokens) error
@@ -323,8 +327,15 @@ func (b *Client) Credentials(ctx context.Context, presetID string, store Credent
 	if store == nil {
 		return Tokens{}, invalid("credential store is required")
 	}
-	b.refreshMu.Lock()
-	defer b.refreshMu.Unlock()
+	var id string
+	if identity, ok := store.(interface{ CredentialID() string }); ok {
+		id = identity.CredentialID()
+	}
+	refresh, err := b.lockCredentialRefresh(ctx, id)
+	if err != nil {
+		return Tokens{}, err
+	}
+	defer b.unlockCredentialRefresh(id, refresh)
 	tokens, err := store.Load(ctx)
 	if err != nil {
 		return tokens, err
@@ -333,12 +344,57 @@ func (b *Client) Credentials(ctx context.Context, presetID string, store Credent
 	if err != nil {
 		return tokens, err
 	}
-	before, _ := json.Marshal(tokens)
-	after, _ := json.Marshal(next)
-	if !bytes.Equal(before, after) {
+	if next != tokens {
 		if err = store.Save(ctx, next); err != nil {
 			return tokens, err
 		}
 	}
 	return next, nil
+}
+
+type credentialRefresh struct {
+	held  chan struct{}
+	users int
+}
+
+func (b *Client) lockCredentialRefresh(ctx context.Context, id string) (*credentialRefresh, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.refreshMu.Lock()
+	if b.refreshing == nil {
+		b.refreshing = make(map[string]*credentialRefresh)
+	}
+	refresh := b.refreshing[id]
+	if refresh == nil {
+		refresh = &credentialRefresh{held: make(chan struct{}, 1)}
+		b.refreshing[id] = refresh
+	}
+	refresh.users++
+	b.refreshMu.Unlock()
+	select {
+	case refresh.held <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			b.unlockCredentialRefresh(id, refresh)
+			return nil, err
+		}
+		return refresh, nil
+	case <-ctx.Done():
+		b.releaseCredentialRefresh(id, refresh)
+		return nil, ctx.Err()
+	}
+}
+
+func (b *Client) unlockCredentialRefresh(id string, refresh *credentialRefresh) {
+	<-refresh.held
+	b.releaseCredentialRefresh(id, refresh)
+}
+
+func (b *Client) releaseCredentialRefresh(id string, refresh *credentialRefresh) {
+	b.refreshMu.Lock()
+	refresh.users--
+	if refresh.users == 0 {
+		delete(b.refreshing, id)
+	}
+	b.refreshMu.Unlock()
 }
