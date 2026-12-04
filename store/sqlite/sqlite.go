@@ -222,7 +222,7 @@ func (st *Store) Commit(ctx context.Context, id string, c core.Commit) (receipt 
 		if ready != 1 {
 			return receipt, core.ErrConflict
 		}
-		state, err = readState(ctx, tx, raw, id)
+		state, err = readRuntimeState(ctx, tx, raw, id)
 		if err != nil {
 			return receipt, err
 		}
@@ -492,7 +492,7 @@ func (st *Store) existingFork(ctx context.Context, r core.ForkRequest) (core.Run
 	} else if err != nil {
 		return core.RuntimeState{}, true, err
 	}
-	state, err := readState(ctx, tx, raw, r.TargetID)
+	state, err := readRuntimeState(ctx, tx, raw, r.TargetID)
 	return state, true, err
 }
 func (st *Store) writeForkPage(ctx context.Context, rolloutID string, records []core.Record) error {

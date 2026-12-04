@@ -25,7 +25,7 @@ func (st *Store) LoadState(ctx context.Context, id string) (core.RuntimeState, e
 		return core.RuntimeState{}, err
 	}
 	st.rows.Add(1)
-	return readState(ctx, tx, raw, id)
+	return readRuntimeState(ctx, tx, raw, id)
 }
 
 func (st *Store) Get(ctx context.Context, id, key string) (core.Record, error) {
@@ -49,7 +49,7 @@ func (st *Store) GetSized(ctx context.Context, id, key string) (core.Record, int
 		return core.Record{}, 0, err
 	}
 	st.rows.Add(1)
-	raw, err := hydrate(ctx, tx, packedValue{payload, entry12}, packedValue{projection, projection12})
+	raw, err := hydrateRuntime(ctx, tx, packedValue{payload, entry12}, packedValue{projection, projection12})
 	if err != nil {
 		return core.Record{}, 0, err
 	}
@@ -292,7 +292,7 @@ func (st *Store) LookupInput(ctx context.Context, id, key string) (core.InputRec
 	}
 	st.rows.Add(1)
 	var entry core.Entry
-	if err = decodeValue(ctx, tx, raw, entry12, &entry); err != nil {
+	if err = decodeRuntimeValue(ctx, tx, raw, entry12, &entry); err != nil {
 		return receipt, err
 	}
 	if entry.Input == nil || entry.Input.ID != key || entry.SessionID != id {
