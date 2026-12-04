@@ -26,7 +26,7 @@ func (st *Store) GetAttempt(ctx context.Context, id, key string) (core.ModelAtte
 	}
 	st.rows.Add(1)
 	var attempt core.ModelAttempt
-	if err = decodeValue(ctx, tx, raw, attempt12, &attempt); err != nil {
+	if err = decodeRuntimeValue(ctx, tx, raw, attempt12, &attempt); err != nil {
 		return attempt, err
 	}
 	if attempt.ID != key || attempt.SessionID != id {
@@ -140,7 +140,7 @@ func saveAttempts(ctx context.Context, tx *sql.Tx, id, rolloutID string, mutatio
 		var raw []byte
 		err := tx.QueryRowContext(ctx, "SELECT payload FROM attempts WHERE session_id=? AND id=?", id, mutation.ID).Scan(&raw)
 		if err == nil {
-			if err = decodeValue(ctx, tx, raw, attempt12, &previous); err != nil {
+			if err = decodeRuntimeValue(ctx, tx, raw, attempt12, &previous); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -160,7 +160,7 @@ func saveAttempts(ctx context.Context, tx *sql.Tx, id, rolloutID string, mutatio
 				return core.ErrCorrupt
 			}
 			var head core.Projection
-			if err = decodeValue(ctx, tx, projection, projection12, &head); err != nil {
+			if err = decodeRuntimeValue(ctx, tx, projection, projection12, &head); err != nil {
 				return err
 			}
 			if !head.Complete() || head.ConfigurationID != attempt.Input.ConfigurationID {

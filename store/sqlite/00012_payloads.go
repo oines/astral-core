@@ -98,18 +98,12 @@ type packedValue struct {
 	shape *field12
 }
 
-type pageHydration struct {
-	packs     []packed12
-	blobs     map[string][]byte
-	remaining map[string]int
-}
-
-// Prepare hydration for only the selected page. One indexed query per bounded hash batch avoids
+// Hydrate only a selected page. One indexed query per bounded hash batch avoids
 // a database round trip for every field. Callers close their initial rows first
 // and keep this lookup in the same read snapshot.
-func prepareHydration(ctx context.Context, tx *sql.Tx, values []packedValue) (*pageHydration, error) {
+func hydrate(ctx context.Context, tx *sql.Tx, values ...packedValue) ([][]byte, error) {
 	packs := make([]packed12, len(values))
-	remaining := map[string]int{}
+	hashes := map[string]bool{}
 	for i, value := range values {
 		if len(value.raw) == 0 {
 			continue
@@ -118,12 +112,12 @@ func prepareHydration(ctx context.Context, tx *sql.Tx, values []packedValue) (*p
 			return nil, core.ErrCorrupt
 		}
 		for _, ref := range packs[i].Refs {
-			remaining[ref.Hash]++
+			hashes[ref.Hash] = true
 		}
 	}
-	blobs := make(map[string][]byte, len(remaining))
-	keys := make([]any, 0, len(remaining))
-	for hash := range remaining {
+	blobs := make(map[string][]byte, len(hashes))
+	keys := make([]any, 0, len(hashes))
+	for hash := range hashes {
 		keys = append(keys, hash)
 	}
 	for start := 0; start < len(keys); start += 200 {
@@ -153,43 +147,15 @@ func prepareHydration(ctx context.Context, tx *sql.Tx, values []packedValue) (*p
 			return nil, err
 		}
 	}
-	if len(blobs) != len(remaining) {
+	if len(blobs) != len(hashes) {
 		return nil, fmt.Errorf("%w: missing payload", core.ErrCorrupt)
-	}
-	return &pageHydration{packs: packs, blobs: blobs, remaining: remaining}, nil
-}
-
-func (h *pageHydration) decode(index int, shape *field12) ([]byte, error) {
-	pack := h.packs[index]
-	h.packs[index] = packed12{}
-	if len(pack.Body) == 0 {
-		return nil, nil
-	}
-	raw, err := decode12(pack, shape, h.blobs)
-	if err != nil {
-		return nil, err
-	}
-	// The current item is fully decoded. A shared blob remains live only
-	// until the last field in the selected page has read it.
-	for _, ref := range pack.Refs {
-		if count := h.remaining[ref.Hash]; count == 1 {
-			delete(h.remaining, ref.Hash)
-			delete(h.blobs, ref.Hash)
-		} else {
-			h.remaining[ref.Hash] = count - 1
-		}
-	}
-	return raw, nil
-}
-
-func hydrate(ctx context.Context, tx *sql.Tx, values ...packedValue) ([][]byte, error) {
-	h, err := prepareHydration(ctx, tx, values)
-	if err != nil {
-		return nil, err
 	}
 	out := make([][]byte, len(values))
 	for i, value := range values {
-		raw, err := h.decode(i, value.shape)
+		if len(value.raw) == 0 {
+			continue
+		}
+		raw, err := decode12(packs[i], value.shape, blobs)
 		if err != nil {
 			return nil, err
 		}
