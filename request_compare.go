@@ -19,6 +19,12 @@ func sameRequestRaw(a, b json.RawMessage) bool {
 	return bytes.Equal(a, b) || sameJSON(a, b)
 }
 
+// Required JSON encodes nil as null and rejects a non-nil empty slice. Only
+// optional JSON can treat all zero-length slices as omitted.
+func sameRequiredRequestRaw(a, b json.RawMessage) bool {
+	return a == nil && b == nil || len(a) != 0 && bytes.Equal(a, b) || sameJSON(a, b)
+}
+
 func sameRequestContent(a, b Content) bool {
 	if !sameRequestString(a.Type, b.Type) || !sameRequestString(a.Text, b.Text) ||
 		!sameRequestString(a.MediaType, b.MediaType) || !sameRequestString(a.URL, b.URL) ||
@@ -28,7 +34,8 @@ func sameRequestContent(a, b Content) bool {
 	if a.ToolCall == nil || b.ToolCall == nil {
 		return a.ToolCall == b.ToolCall
 	}
-	return sameRequestString(a.ToolCall.ID, b.ToolCall.ID) && sameRequestString(a.ToolCall.Name, b.ToolCall.Name) && sameRequestRaw(a.ToolCall.Arguments, b.ToolCall.Arguments) && sameRequestRaw(a.ToolCall.Metadata, b.ToolCall.Metadata)
+	return sameRequestString(a.ToolCall.ID, b.ToolCall.ID) && sameRequestString(a.ToolCall.Name, b.ToolCall.Name) &&
+		sameRequiredRequestRaw(a.ToolCall.Arguments, b.ToolCall.Arguments) && sameRequestRaw(a.ToolCall.Metadata, b.ToolCall.Metadata)
 }
 
 // Anchors are conservative: a size change is a replacement. This filter avoids

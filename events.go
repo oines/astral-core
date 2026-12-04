@@ -1,6 +1,7 @@
 package astral
 
 import (
+	"bytes"
 	"sync"
 	"time"
 )
@@ -105,13 +106,36 @@ func (h *eventHub) publish(e Event) {
 	e.Sequence = h.sequence
 	e.SessionID = h.id
 	for s := range h.subscribers {
-		select {
-		case s.channel <- clone(e):
-		default:
+		if len(s.channel) == cap(s.channel) {
 			h.remove(s, ErrSlowSubscriber)
+			continue
 		}
+		s.channel <- cloneEvent(e)
 	}
 }
+func cloneEvent(event Event) Event {
+	event.Attempt = copyPointerValue(event.Attempt)
+	if event.Model != nil {
+		model := *event.Model
+		model.ContentIndex = copyPointerValue(model.ContentIndex)
+		model.Data = bytes.Clone(model.Data)
+		model.Metadata = bytes.Clone(model.Metadata)
+		event.Model = &model
+	}
+	if event.Progress != nil {
+		progress := *event.Progress
+		progress.Details = bytes.Clone(progress.Details)
+		event.Progress = &progress
+	}
+	if event.Message != nil {
+		message := *event.Message
+		message.Content = cloneContent(message.Content)
+		message.Metadata = bytes.Clone(message.Metadata)
+		event.Message = &message
+	}
+	return event
+}
+
 func (h *eventHub) close(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -150,10 +174,19 @@ type SessionSnapshot struct {
 func (s *Session) Snapshot() SessionSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	snapshot := SessionSnapshot{State: clone(s.state), Approvals: clone(s.pendingApprovalsLocked()), Unresolved: clone(s.unresolvedLocked()), Running: s.active != nil, Maintenance: s.maintenance, Attempt: clone(s.attempt), Error: s.operationError}
-	if !s.busyLocked() {
-		execution := s.executionStateLocked()
-		snapshot.CanContinue = execution.Continuable(execution.HasQueuedInputs)
+	approvals := s.pendingApprovalsLocked()
+	for i := range approvals {
+		approvals[i].Invocation = cloneInvocation(approvals[i].Invocation)
+		approvals[i].Request.Details = bytes.Clone(approvals[i].Request.Details)
+	}
+	unresolved := s.unresolvedLocked()
+	for i := range unresolved {
+		unresolved[i] = cloneToolRecord(unresolved[i])
+	}
+	snapshot := SessionSnapshot{
+		State: clonePublicState(s.state), Approvals: approvals, Unresolved: unresolved,
+		Running: s.active != nil, Maintenance: s.maintenance, Attempt: copyPointerValue(s.attempt), Error: s.operationError,
+		CanContinue: !s.busyLocked() && s.canContinueLocked(),
 	}
 	s.events.mu.Lock()
 	snapshot.EventSequence = s.events.sequence

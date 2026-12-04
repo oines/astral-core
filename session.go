@@ -62,7 +62,7 @@ func NewSession(ctx context.Context, config Config, options SessionOptions) (*Se
 	for _, tool := range config.Tools {
 		defaults.Tools = append(defaults.Tools, clone(tool.Definition()))
 	}
-	_, err = s.append(ctx, Entry{Kind: EntryCreated, Created: &CreationRecord{FormatVersion: FormatVersion, SessionID: s.id, RolloutID: newID()}}, Entry{Kind: EntryConfiguration, Configuration: &defaults})
+	err = s.append(ctx, Entry{Kind: EntryCreated, Created: &CreationRecord{FormatVersion: FormatVersion, SessionID: s.id, RolloutID: newID()}}, Entry{Kind: EntryConfiguration, Configuration: &defaults})
 	if err == nil && (s.config.CollectContext != nil || s.config.CollectContextReadOnly != nil) {
 		_, _, err = s.prepareStep(ctx, prepareOptions{passiveOnly: true, reason: "created"})
 	}
@@ -87,9 +87,10 @@ func OpenSession(ctx context.Context, config Config, id string) (*Session, error
 	if err == nil {
 		s.rolloutID = s.state.RolloutID
 		var entries []Entry
-		entries, err = s.loadWindow(ctx, s.state)
+		var size int
+		entries, size, err = s.loadWindow(ctx, s.state)
 		if err == nil {
-			s.setWindow(entries)
+			s.setWindow(entries, size)
 		}
 	}
 	if err != nil {
@@ -246,6 +247,7 @@ func (s *Session) beginMaintenance(ctx context.Context) (context.Context, func()
 	s.maintenance, s.maintenanceCancel, s.maintenanceDone = true, cancel, done
 	s.maintenanceContext = operation
 	s.operationError = ""
+	s.publishLocked(Event{Type: EventMaintenanceStart})
 	return operation, func() {
 		stop()
 		cancel()
@@ -256,6 +258,7 @@ func (s *Session) beginMaintenance(ctx context.Context) (context.Context, func()
 		s.maintenanceContext = nil
 		s.maintenanceDone = nil
 		close(done)
+		s.publishLocked(Event{Type: EventMaintenanceEnd})
 	}, nil
 }
 func (s *Session) Cancel() {

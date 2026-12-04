@@ -264,6 +264,22 @@ func partFromBlock(c *client.Client, block map[string]any) core.Content {
 	return part
 }
 
+func finishBlock(block map[string]any, deltas map[string]*strings.Builder, complete bool) error {
+	for field, buffer := range deltas {
+		if field != "input" {
+			block[field] = buffer.String()
+		}
+	}
+	if args := deltas["input"]; complete && args != nil {
+		input, err := client.Object(json.RawMessage(args.String()))
+		if err != nil {
+			return fmt.Errorf("%w: incomplete tool arguments", core.ErrIncompleteResponse)
+		}
+		block["input"] = input
+	}
+	return nil
+}
+
 func (m *Model) Stream(ctx context.Context, req core.Request, emit func(core.ModelEvent)) (core.Reply, error) {
 	body, err := m.requestBody(req, false)
 	if err != nil {
@@ -315,8 +331,7 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 	}
 	done, started := false, false
 	requestID := ""
-	open := map[int]bool{}
-	arguments := map[int]string{}
+	open := map[int]map[string]*strings.Builder{}
 	if m.client.Streaming() {
 		err = utils.FetchSSE(ctx, m.client.Config.HTTPClient, m.client.Options(ctx, "/messages", body), func(e *utils.SSEEvent) error {
 			requestID = e.Header.Get("request-id")
@@ -346,7 +361,7 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 					return fmt.Errorf("%w: invalid block start", core.ErrIncompleteResponse)
 				}
 				wire.Content = append(wire.Content, v.Block)
-				open[v.Index] = true
+				open[v.Index] = nil
 				p := partFromBlock(m.client, v.Block)
 				data, _ := json.Marshal(map[string]any{"type": p.Type})
 				emit(core.ModelEvent{Type: "content_start", ContentIndex: &v.Index, Data: data, Metadata: p.Metadata})
@@ -358,48 +373,54 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 					emit(core.ModelEvent{Type: kind, ContentIndex: &v.Index, Text: p.Text})
 				}
 			case "content_block_delta":
-				if !open[v.Index] {
+				deltas, exists := open[v.Index]
+				if !exists {
 					return fmt.Errorf("%w: delta outside open block", core.ErrIncompleteResponse)
 				}
 				block := wire.Content[v.Index]
-				kind, text := "", ""
+				var field, kind, text string
 				switch v.Delta.Type {
 				case "text_delta":
 					if str(block, "type") != "text" {
 						return fmt.Errorf("%w: text delta in non-text block", core.ErrIncompleteResponse)
 					}
-					block["text"] = str(block, "text") + v.Delta.Text
-					kind, text = "text_delta", v.Delta.Text
+					field, kind, text = "text", "text_delta", v.Delta.Text
 				case "thinking_delta":
-					block["thinking"] = str(block, "thinking") + v.Delta.Thinking
-					kind, text = "reasoning_delta", v.Delta.Thinking
+					field, kind, text = "thinking", "reasoning_delta", v.Delta.Thinking
 				case "signature_delta":
-					block["signature"] = str(block, "signature") + v.Delta.Signature
+					field, text = "signature", v.Delta.Signature
 				case "input_json_delta":
 					if str(block, "type") != "tool_use" {
 						return fmt.Errorf("%w: arguments in non-tool block", core.ErrIncompleteResponse)
 					}
-					arguments[v.Index] += v.Delta.JSON
-					kind, text = "tool_call_delta", v.Delta.JSON
+					field, kind, text = "input", "tool_call_delta", v.Delta.JSON
 				default:
 					return fmt.Errorf("%w: unsupported Messages delta %q", core.ErrIncompleteResponse, v.Delta.Type)
 				}
+				if deltas == nil {
+					deltas = make(map[string]*strings.Builder)
+					open[v.Index] = deltas
+				}
+				buffer := deltas[field]
+				if buffer == nil {
+					buffer = new(strings.Builder)
+					if field != "input" {
+						buffer.WriteString(str(block, field))
+					}
+					deltas[field] = buffer
+				}
+				buffer.WriteString(text)
 				if kind != "" {
 					data, _ := json.Marshal(map[string]any{"name": str(block, "name")})
 					emit(core.ModelEvent{Type: kind, ContentIndex: &v.Index, Text: text, ToolCallID: str(block, "id"), Data: data})
 				}
 			case "content_block_stop":
-				if !open[v.Index] {
+				deltas, exists := open[v.Index]
+				if !exists {
 					return fmt.Errorf("%w: unexpected block stop", core.ErrIncompleteResponse)
 				}
 				delete(open, v.Index)
-				if args, ok := arguments[v.Index]; ok {
-					input, er := client.Object(json.RawMessage(args))
-					if er != nil {
-						return fmt.Errorf("%w: incomplete tool arguments", core.ErrIncompleteResponse)
-					}
-					wire.Content[v.Index]["input"] = input
-				}
+				return finishBlock(wire.Content[v.Index], deltas, true)
 			case "message_delta":
 				wire.StopReason = v.Delta.StopReason
 				applyUsage(v.Usage)
@@ -414,6 +435,9 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 			}
 			return nil
 		})
+		for index, deltas := range open {
+			_ = finishBlock(wire.Content[index], deltas, false)
+		}
 	} else {
 		v, header, raw, er := utils.FetchJSONBody[message](ctx, m.client.Config.HTTPClient, m.client.Options(ctx, "/messages", body))
 		err = er
@@ -476,6 +500,10 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 		}
 	}
 	return reply, models.ModelError(err)
+}
+
+func (m *Model) CanRecoverRequest(cause error) bool {
+	return models.IsEncryptedReasoningError(cause)
 }
 
 func (m *Model) RecoverRequest(ctx context.Context, req core.Request, cause error) (core.Request, bool, error) {

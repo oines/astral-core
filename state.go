@@ -2,6 +2,7 @@ package astral
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"time"
 )
@@ -49,19 +50,50 @@ type RuntimeState struct {
 	CurrentAttemptID string `json:"current_attempt_id,omitempty"`
 }
 
+func cloneProjection(p Projection) Projection {
+	p.ToolEntries = maps.Clone(p.ToolEntries)
+	p.PendingCalls = maps.Clone(p.PendingCalls)
+	p.Unresolved = maps.Clone(p.Unresolved)
+	return p
+}
+
+func cloneRuntimeState(state RuntimeState) RuntimeState {
+	state.Branch = cloneProjection(state.Branch)
+	state.Tools = maps.Clone(state.Tools)
+	state.Approvals = maps.Clone(state.Approvals)
+	state.PendingInputs = maps.Clone(state.PendingInputs)
+	return state
+}
+
 // Reduce is the single state transition used by live commits, backend replay,
 // and checkpoint verification. Its cost depends on this batch and unfinished
 // work, never on the total number of historical records.
 func Reduce(previous RuntimeState, c Commit) (RuntimeState, []Record, error) {
+	state, err := copyJSON(previous)
+	if err != nil {
+		return RuntimeState{}, nil, err
+	}
+	next, records, err := reduce(state, c)
+	for i := range records {
+		records[i].Projection = clone(records[i].Projection)
+	}
+	return next, records, err
+}
+
+// ReduceBorrowed applies a commit to an already validated backend checkpoint.
+// It shares immutable entries with previous and copies the maps it changes.
+// Callers must keep both checkpoints and returned records immutable.
+func ReduceBorrowed(previous RuntimeState, c Commit) (RuntimeState, []Record, error) {
+	return reduce(cloneRuntimeState(previous), c)
+}
+
+func reduce(state RuntimeState, c Commit) (RuntimeState, []Record, error) {
+	previous := state
 	if c.ID == "" || len(c.Entries)+len(c.Attempts) == 0 || c.ExpectedVersion != previous.Version || previous.Version == 0 && len(c.Entries) == 0 {
 		return RuntimeState{}, nil, ErrConflict
 	}
 	if previous.Version > 0 && !SupportsFormat(previous.FormatVersion) {
 		return RuntimeState{}, nil, ErrUnsupportedFormat
-	}
-	state, err := copyJSON(previous)
-	if err != nil {
-		return RuntimeState{}, nil, err
 	}
 	records := make([]Record, 0, len(c.Entries))
 	ids := map[string]bool{}
@@ -93,7 +125,7 @@ func Reduce(previous RuntimeState, c Commit) (RuntimeState, []Record, error) {
 				if e.Created.ForkEntryID == "" || e.Created.Projection.HeadID != e.Created.ForkEntryID || !e.Created.Projection.Complete() {
 					return RuntimeState{}, nil, ErrCorrupt
 				}
-				state.Branch = clone(*e.Created.Projection)
+				state.Branch = cloneProjection(*e.Created.Projection)
 			} else if e.Created.ForkEntryID != "" {
 				return RuntimeState{}, nil, ErrCorrupt
 			}
@@ -303,7 +335,7 @@ func Reduce(previous RuntimeState, c Commit) (RuntimeState, []Record, error) {
 			state.Branch.CompactionID = e.ID
 			state.Branch.ThroughID = e.Compaction.ThroughID
 		case EntryRun:
-			state.LastRun = clone(e.Run)
+			state.LastRun = copyPointerValue(e.Run)
 			if e.Run.Status == "failed" || e.Run.Status == "cancelled" {
 				// An acknowledged stop ends this logical generation. A later
 				// Continue may apply queued steering and the current configuration.
@@ -313,7 +345,7 @@ func Reduce(previous RuntimeState, c Commit) (RuntimeState, []Record, error) {
 		}
 		r := Record{Entry: e}
 		if e.IsHistory() {
-			p := clone(state.Branch)
+			p := cloneProjection(state.Branch)
 			r.Projection = &p
 		}
 		records = append(records, r)

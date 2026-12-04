@@ -170,7 +170,7 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 	// A forced compaction discards this candidate. Only automatic compaction
 	// needs its budget to decide whether to summarize and how much to retain.
 	if !options.compact {
-		incomingMessages := clone(candidate.Request.Messages[len(old.Request.Messages):])
+		incomingMessages := candidate.Request.Messages[len(old.Request.Messages):]
 		candidate, budgetErr = s.fitContext(ctx, model, candidate, options.generation)
 		if budgetErr != nil && !errors.Is(budgetErr, ErrBudget) {
 			return preparedStep{}, summary, budgetErr
@@ -180,7 +180,7 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 		if needsCompact {
 			incoming := old
 			incoming.anchor = nil
-			incoming.Request.Messages = incomingMessages
+			incoming.Request.Messages = clone(incomingMessages)
 			incoming, incomingErr := s.fitContext(ctx, model, incoming, false)
 			if incomingErr != nil {
 				return preparedStep{}, summary, incomingErr
@@ -278,7 +278,7 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 		mutations = append(mutations, AttemptMutation{ID: a.ID, Create: &a})
 	}
 	if len(drafts)+len(mutations) > 0 {
-		_, err := s.commitLocked(ctx, drafts, mutations)
+		err := s.commitLocked(ctx, drafts, mutations)
 		if err != nil {
 			return preparedStep{}, summary, err
 		}

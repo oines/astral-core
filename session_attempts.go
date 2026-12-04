@@ -49,7 +49,7 @@ func (s *Session) createAttempt(ctx context.Context, input RequestInput, call mo
 	defer s.mu.Unlock()
 	attempt.Version = s.state.Version + 1
 	mutations = append(mutations, AttemptMutation{ID: attempt.ID, Create: &attempt})
-	_, err := s.commitLocked(ctx, nil, mutations)
+	err := s.commitLocked(ctx, nil, mutations)
 	return attempt, err
 }
 

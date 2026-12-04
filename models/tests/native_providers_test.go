@@ -168,3 +168,42 @@ func TestNativeProvidersRejectUnfinishedStreams(t *testing.T) {
 		})
 	}
 }
+
+func TestAnthropicPartialStreamRetainsBlockDeltas(t *testing.T) {
+	for _, stopTool := range []bool{false, true} {
+		t.Run(fmt.Sprint(stopTool), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := []string{
+					`{"type":"message_start","message":{"role":"assistant","content":[]}}`,
+					`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"hello","signature":"first"}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" there"}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"-second"}}`,
+					`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"lookup","input":{}}}`,
+					`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}`,
+				}
+				if stopTool {
+					events = append(events, `{"type":"content_block_stop","index":1}`)
+				}
+				for _, event := range events {
+					fmt.Fprintf(w, "data: %s\n\n", event)
+				}
+			}))
+			defer server.Close()
+			config := models.Config{Model: "fixture", BaseURL: server.URL}
+			m, err := anthropic.New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := core.Request{ModelID: "fixture", MaxOutputTokens: 1000, Messages: []core.Message{core.User("test")}}
+			reply, err := m.Stream(t.Context(), req, nil)
+			if !errors.Is(err, core.ErrIncompleteResponse) || stopTool && !strings.Contains(err.Error(), "incomplete tool arguments") {
+				t.Fatalf("unexpected stream error: %v", err)
+			}
+			parts := reply.Message.Content
+			if len(parts) != 2 || parts[0].Text != "hello there" || !strings.Contains(string(parts[0].Data), `"signature":"first-second"`) {
+				t.Fatalf("incomplete stream lost thinking or signature: %+v", parts)
+			}
+		})
+	}
+}

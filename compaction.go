@@ -15,11 +15,7 @@ func (s *Session) Compact(ctx context.Context, instructions string) (CompactionR
 	if err != nil {
 		return CompactionRecord{}, err
 	}
-	defer func() {
-		finish()
-		s.publish(Event{Type: EventMaintenanceEnd})
-	}()
-	s.publish(Event{Type: EventMaintenanceStart})
+	defer finish()
 	_, record, err := s.prepareStep(ctx, prepareOptions{passiveOnly: true, compact: true, instructions: instructions, reason: "compact"})
 	s.mu.Lock()
 	s.operationError = errorText(err)

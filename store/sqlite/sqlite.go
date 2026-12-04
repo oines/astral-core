@@ -123,8 +123,8 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	st := &Store{db: db, path: abs}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -157,7 +157,8 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	st.readDB.SetMaxOpenConns(maxReadConnections)
-	st.readDB.SetMaxIdleConns(maxReadConnections)
+	st.readDB.SetMaxIdleConns(1)
+	st.readDB.SetConnMaxIdleTime(3 * time.Minute)
 	return st, nil
 }
 func decodeState(raw []byte, id string) (core.RuntimeState, error) {
@@ -189,14 +190,6 @@ func conflict(err error) error {
 	var code interface{ Code() int }
 	if errors.As(err, &code) && code.Code()&255 == 19 {
 		return fmt.Errorf("%w: %v", core.ErrConflict, err)
-	}
-	return err
-}
-func (st *Store) activeRollout(ctx context.Context, id string) error {
-	var one int
-	err := st.db.QueryRowContext(ctx, "SELECT 1 FROM rollouts WHERE id=? AND status='active'", id).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return core.ErrNotFound
 	}
 	return err
 }
@@ -281,7 +274,7 @@ func (st *Store) Commit(ctx context.Context, id string, c core.Commit) (receipt 
 	if err != nil {
 		return receipt, err
 	}
-	next, records, err := core.Reduce(state, confirmed)
+	next, records, err := core.ReduceBorrowed(state, confirmed)
 	if err != nil {
 		return receipt, err
 	}
@@ -493,7 +486,10 @@ func (st *Store) existingFork(ctx context.Context, r core.ForkRequest) (core.Run
 	if ready == 0 {
 		return core.RuntimeState{}, false, nil
 	}
-	if err = st.activeRollout(ctx, rolloutID); err != nil {
+	var active int
+	if err = tx.QueryRowContext(ctx, "SELECT 1 FROM rollouts WHERE id=? AND status='active'", rolloutID).Scan(&active); errors.Is(err, sql.ErrNoRows) {
+		return core.RuntimeState{}, true, core.ErrNotFound
+	} else if err != nil {
 		return core.RuntimeState{}, true, err
 	}
 	state, err := readState(ctx, tx, raw, r.TargetID)

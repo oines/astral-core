@@ -172,7 +172,7 @@ func (s *Session) Configuration() Configuration {
 	if s.closed {
 		return Configuration{}
 	}
-	return clone(s.configurationLocked())
+	return cloneConfiguration(s.configurationLocked())
 }
 
 func (s *Session) Configure(ctx context.Context, configuration Configuration) error {
@@ -194,7 +194,7 @@ func (s *Session) Configure(ctx context.Context, configuration Configuration) er
 	if s.busyLocked() {
 		return ErrBusy
 	}
-	_, err = s.appendLocked(ctx, Entry{Kind: EntryConfiguration, Configuration: &owned})
+	err = s.appendLocked(ctx, Entry{Kind: EntryConfiguration, Configuration: &owned})
 	return err
 }
 
@@ -223,7 +223,7 @@ func (s *Session) SelectModel(ctx context.Context, selection ModelSelection) err
 	}
 	configuration := s.configurationLocked()
 	configuration.Selection = owned
-	_, err = s.appendLocked(ctx, Entry{Kind: EntryConfiguration, Configuration: &configuration})
+	err = s.appendLocked(ctx, Entry{Kind: EntryConfiguration, Configuration: &configuration})
 	return err
 }
 

@@ -123,6 +123,10 @@ func (m estimatedModel) PrepareExecution(ctx context.Context, request Request) (
 	return nil, nil
 }
 
+func (m estimatedModel) CanRecoverRequest(cause error) bool {
+	return CanRecoverModelRequest(m.Model, cause)
+}
+
 func (m estimatedModel) RecoverRequest(ctx context.Context, request Request, cause error) (Request, bool, error) {
 	// The outer recovery boundary already owns the request and isolates output.
 	if recoverer, ok := m.Model.(ModelRequestRecoverer); ok {

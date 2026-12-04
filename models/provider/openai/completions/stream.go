@@ -15,10 +15,11 @@ type stream struct {
 	parts                    []astral.Content
 	text, reasoning, refusal int
 	calls                    map[int]int
-	arguments                map[int]string
-	reasoningContent         *string
-	reasoningText            string
-	details                  []chatReasoningDetail
+	textByPart               map[int]*strings.Builder
+	reasoningContent         strings.Builder
+	hasReasoningContent      bool
+	reasoningText            strings.Builder
+	details                  reasoningDetails
 	nativeContent            bool
 	nativeParts              map[int][]json.RawMessage
 	nativeIndex              int
@@ -34,7 +35,7 @@ func newStream(c *client.Client, emit func(astral.ModelEvent)) *stream {
 		emit = func(astral.ModelEvent) {}
 	}
 	return &stream{client: c, emit: emit, text: -1, reasoning: -1, refusal: -1,
-		calls: map[int]int{}, arguments: map[int]string{}, nativeIndex: -1, nativeParts: map[int][]json.RawMessage{}}
+		calls: map[int]int{}, textByPart: map[int]*strings.Builder{}, nativeIndex: -1, nativeParts: map[int][]json.RawMessage{}}
 }
 
 func (s *stream) add(part astral.Content) int {
@@ -54,6 +55,64 @@ func (s *stream) delta(index int, kind, text string) {
 	s.emit(event)
 }
 
+func (s *stream) appendText(index int, text string) {
+	if text == "" {
+		return
+	}
+	buffer := s.textByPart[index]
+	if buffer == nil {
+		buffer = new(strings.Builder)
+		s.textByPart[index] = buffer
+	}
+	buffer.WriteString(text)
+}
+
+func (s *stream) reasoningDisplay() string {
+	if s.hasReasoningContent {
+		return s.reasoningContent.String()
+	}
+	if s.reasoningText.Len() != 0 {
+		return s.reasoningText.String()
+	}
+	return s.details.display()
+}
+
+func (s *stream) appendReasoning(delta chatChunkDelta) {
+	if s.reasoning < 0 {
+		s.reasoning = s.add(astral.Content{Type: "reasoning", Metadata: s.client.Metadata("chat.reasoning")})
+	}
+	// The display source can change only when a higher-priority field first
+	// appears. An explicitly empty reasoning_content still takes precedence.
+	switching := !s.hasReasoningContent && (delta.ReasoningContent != nil || s.reasoningText.Len() == 0 && delta.Reasoning != "")
+	var previous string
+	if switching {
+		previous = s.reasoningDisplay()
+	}
+	var addition string
+	if delta.ReasoningContent != nil {
+		s.hasReasoningContent = true
+		addition = *delta.ReasoningContent
+		s.reasoningContent.WriteString(addition)
+	}
+	s.reasoningText.WriteString(delta.Reasoning)
+	if !s.hasReasoningContent {
+		addition = delta.Reasoning
+	}
+	if detailDelta := s.details.append(delta.ReasoningDetails); !s.hasReasoningContent && s.reasoningText.Len() == 0 {
+		addition = detailDelta
+	}
+	if switching {
+		var prefix bool
+		addition, prefix = strings.CutPrefix(s.reasoningDisplay(), previous)
+		if !prefix {
+			return
+		}
+	}
+	if addition != "" {
+		s.delta(s.reasoning, "reasoning_delta", addition)
+	}
+}
+
 func (s *stream) process(chunk chatChunkResponse) error {
 	if s.id == "" {
 		s.id, s.model = chunk.ID, chunk.Model
@@ -71,31 +130,9 @@ func (s *stream) process(chunk chatChunkResponse) error {
 	choice := chunk.Choices[0]
 	delta := choice.Delta
 	if delta.ReasoningContent != nil || delta.Reasoning != "" || len(delta.ReasoningDetails) > 0 {
-		if s.reasoning < 0 {
-			s.reasoning = s.add(astral.Content{Type: "reasoning", Metadata: s.client.Metadata("chat.reasoning")})
-		}
-		previous := s.parts[s.reasoning].Text
-		if delta.ReasoningContent != nil {
-			if s.reasoningContent == nil {
-				value := ""
-				s.reasoningContent = &value
-			}
-			*s.reasoningContent += *delta.ReasoningContent
-		}
-		s.reasoningText += delta.Reasoning
-		s.details = mergeReasoningDetails(s.details, delta.ReasoningDetails)
-		text := s.reasoningText
-		if s.reasoningContent != nil {
-			text = *s.reasoningContent
-		} else if text == "" {
-			text = detailText(s.details)
-		}
-		s.parts[s.reasoning].Text = text
-		if strings.HasPrefix(text, previous) && len(text) > len(previous) {
-			s.delta(s.reasoning, "reasoning_delta", strings.TrimPrefix(text, previous))
-		}
 		// This remains live until the terminal event. Encrypted details arriving
 		// after answer text still update the same durable reasoning block.
+		s.appendReasoning(delta)
 	}
 	if err := s.appendContent(delta.Content); err != nil {
 		return err
@@ -104,7 +141,7 @@ func (s *stream) process(chunk chatChunkResponse) error {
 		if s.refusal < 0 {
 			s.refusal = s.add(astral.Content{Type: "refusal"})
 		}
-		s.parts[s.refusal].Text += delta.Refusal
+		s.appendText(s.refusal, delta.Refusal)
 		s.delta(s.refusal, "refusal_delta", delta.Refusal)
 	}
 	for _, fragment := range delta.ToolCalls {
@@ -129,7 +166,7 @@ func (s *stream) process(chunk chatChunkResponse) error {
 			}
 			call.Name = fragment.Function.Name
 		}
-		s.arguments[index] += fragment.Function.Arguments
+		s.appendText(index, fragment.Function.Arguments)
 		if fragment.Function.Arguments != "" {
 			s.delta(index, "tool_call_delta", fragment.Function.Arguments)
 		}
@@ -151,30 +188,38 @@ func (s *stream) finish(success bool) (astral.Reply, error) {
 	}
 	if s.reasoning >= 0 {
 		wire := map[string]any{}
-		if s.reasoningContent != nil {
-			wire["reasoning_content"] = *s.reasoningContent
+		s.parts[s.reasoning].Text = s.reasoningDisplay()
+		if s.hasReasoningContent {
+			wire["reasoning_content"] = s.reasoningContent.String()
 		}
-		if s.reasoningText != "" {
-			wire["reasoning"] = s.reasoningText
+		if s.reasoningText.Len() != 0 {
+			wire["reasoning"] = s.reasoningText.String()
 		}
-		if s.details != nil {
-			wire["reasoning_details"] = s.details
+		if len(s.details.wire) != 0 {
+			s.details.flushTail()
+			wire["reasoning_details"] = s.details.wire
 		}
 		s.parts[s.reasoning].Data, _ = json.Marshal(wire)
 	}
 	var err error
-	for index, arguments := range s.arguments {
+	for index, buffer := range s.textByPart {
+		part := &s.parts[index]
+		if part.ToolCall == nil {
+			part.Text = buffer.String()
+			continue
+		}
+		arguments := buffer.String()
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
 		if !json.Valid([]byte(arguments)) {
-			call := s.parts[index].ToolCall
+			call := part.ToolCall
 			data, _ := json.Marshal(map[string]any{"type": "incomplete_tool_call", "id": call.ID, "name": call.Name, "arguments": arguments})
 			s.parts[index] = astral.Content{Type: "provider", Data: data, Metadata: s.client.Metadata("chat.incomplete")}
 			err = fmt.Errorf("%w: tool arguments are not complete JSON", astral.ErrIncompleteResponse)
 			continue
 		}
-		s.parts[index].ToolCall.Arguments = json.RawMessage(arguments)
+		part.ToolCall.Arguments = json.RawMessage(arguments)
 	}
 	reason := astral.FinishStop
 	switch s.rawFinish {
@@ -216,56 +261,4 @@ func (s *stream) finish(success bool) (astral.Reply, error) {
 		}
 	}
 	return reply, err
-}
-
-// Ported from Twilight's reasoning-details merger. Index is optional and is not
-// a stable cross-chunk identity. Only adjacent text/summary fragments merge;
-// opaque/encrypted entries always retain their individual wire order.
-func mergeReasoningDetails(acc, delta []chatReasoningDetail) []chatReasoningDetail {
-	for _, detail := range delta {
-		kind, _ := detail["type"].(string)
-		field := ""
-		switch kind {
-		case "reasoning.text":
-			field = "text"
-		case "reasoning.summary":
-			field = "summary"
-		}
-		if field == "" || len(acc) == 0 || acc[len(acc)-1]["type"] != kind {
-			copy := chatReasoningDetail{}
-			for key, value := range detail {
-				copy[key] = value
-			}
-			acc = append(acc, copy)
-			continue
-		}
-		target := acc[len(acc)-1]
-		for key, value := range detail {
-			piece, stringValue := value.(string)
-			switch {
-			case key == field && stringValue:
-				previous, _ := target[key].(string)
-				target[key] = previous + piece
-			case stringValue && piece == "":
-				if _, exists := target[key]; !exists {
-					target[key] = value
-				}
-			default:
-				target[key] = value
-			}
-		}
-	}
-	return acc
-}
-
-func detailText(details []chatReasoningDetail) string {
-	var text strings.Builder
-	for _, detail := range details {
-		if value, ok := detail["text"].(string); ok {
-			text.WriteString(value)
-		} else if value, ok := detail["summary"].(string); ok {
-			text.WriteString(value)
-		}
-	}
-	return text.String()
 }

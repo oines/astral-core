@@ -22,9 +22,10 @@ type response struct {
 }
 
 type streamItem struct {
-	part astral.Content
-	id   string
-	done bool
+	part  astral.Content
+	delta strings.Builder
+	id    string
+	done  bool
 }
 
 type stream struct {
@@ -149,7 +150,7 @@ func (s *stream) process(event *utils.SSEEvent) error {
 			update.ToolCallID = item.part.ToolCall.ID
 			update.Data, _ = json.Marshal(map[string]any{"name": item.part.ToolCall.Name})
 		} else {
-			item.part.Text += value.Delta
+			item.delta.WriteString(value.Delta)
 		}
 		s.emit(update)
 	}
@@ -210,7 +211,11 @@ func (s *stream) finish(cause error) (astral.Reply, error) {
 			err = fmt.Errorf("%w: missing output item "+strconv.Itoa(i), astral.ErrIncompleteResponse)
 			break
 		}
-		parts = append(parts, item.part)
+		part := item.part
+		if !item.done {
+			part.Text += item.delta.String()
+		}
+		parts = append(parts, part)
 	}
 	if cause == nil && !s.terminal && err == nil {
 		err = &astral.ModelError{Code: "incomplete_stream", Message: "provider response ended before its terminal event",

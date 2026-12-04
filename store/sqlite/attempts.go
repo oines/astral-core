@@ -108,11 +108,15 @@ func (st *Store) ScanAttempts(ctx context.Context, id string, q core.AttemptQuer
 	if err = rows.Close(); err != nil {
 		return core.AttemptPage{}, err
 	}
-	decoded, err := hydrate(ctx, tx, values...)
+	hydration, err := prepareHydration(ctx, tx, values)
 	if err != nil {
 		return core.AttemptPage{}, err
 	}
-	for _, raw := range decoded {
+	for i := range hydration.packs {
+		raw, err := hydration.decode(i, attempt12)
+		if err != nil {
+			return core.AttemptPage{}, err
+		}
 		var attempt core.ModelAttempt
 		if json.Unmarshal(raw, &attempt) != nil || attempt.SessionID != id {
 			return core.AttemptPage{}, core.ErrCorrupt

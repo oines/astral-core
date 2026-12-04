@@ -15,12 +15,8 @@ func (c *Client) RecoverRequest(ctx context.Context, req core.Request, cause err
 	if !models.IsEncryptedReasoningError(cause) {
 		return core.Request{}, false, nil
 	}
-	raw, err := json.Marshal(req)
+	owned, err := core.CopyRequest(req)
 	if err != nil {
-		return core.Request{}, false, err
-	}
-	var owned core.Request
-	if err = json.Unmarshal(raw, &owned); err != nil {
 		return core.Request{}, false, err
 	}
 	changed := false

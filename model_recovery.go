@@ -13,6 +13,18 @@ type ModelRequestRecoverer interface {
 	RecoverRequest(context.Context, Request, error) (Request, bool, error)
 }
 
+// CanRecoverModelRequest lets adapters skip request copying when the failure
+// cannot be repaired. Recoverers without a filter still receive every cause.
+func CanRecoverModelRequest(model Model, cause error) bool {
+	if _, ok := model.(ModelRequestRecoverer); !ok {
+		return false
+	}
+	if filter, ok := model.(interface{ CanRecoverRequest(error) bool }); ok {
+		return filter.CanRecoverRequest(cause)
+	}
+	return true
+}
+
 func RecoverModelRequest(ctx context.Context, model Model, request Request, cause error) (out Request, recovered bool, err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -24,7 +36,7 @@ func RecoverModelRequest(ctx context.Context, model Model, request Request, caus
 		return Request{}, false, ctx.Err()
 	}
 	recoverer, ok := model.(ModelRequestRecoverer)
-	if !ok {
+	if !ok || !CanRecoverModelRequest(model, cause) {
 		return Request{}, false, nil
 	}
 	owned, err := CopyRequest(request)
@@ -40,7 +52,7 @@ func RecoverModelRequest(ctx context.Context, model Model, request Request, caus
 		!sameJSON(out.Tools, request.Tools) || !sameJSON(out.Options, request.Options) {
 		return Request{}, false, fmtInvalid("request recovery changed model configuration")
 	}
-	if sameJSON(out.Messages, request.Messages) {
+	if (out.Messages == nil) == (request.Messages == nil) && sameRequestMessages(out.Messages, request.Messages) {
 		return Request{}, false, nil
 	}
 	for _, message := range out.Messages {

@@ -101,7 +101,7 @@ func (s *Session) Fork(ctx context.Context, id string, options ForkOptions) (*Se
 	}
 	// Admission is bounded by effective context, before any target is published.
 	seed.RolloutID = s.rolloutID
-	_, err = s.loadWindow(forkCtx, seed)
+	_, _, err = s.loadWindow(forkCtx, seed)
 	if err != nil {
 		return nil, err
 	}

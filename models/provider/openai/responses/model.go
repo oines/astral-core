@@ -127,6 +127,10 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(astral.Model
 
 func hasError(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
 
+func (m *Model) CanRecoverRequest(cause error) bool {
+	return models.IsEncryptedReasoningError(cause)
+}
+
 func (m *Model) RecoverRequest(ctx context.Context, req astral.Request, cause error) (astral.Request, bool, error) {
 	return m.client.RecoverRequest(ctx, req, cause)
 }
