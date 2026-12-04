@@ -23,6 +23,30 @@ func request() astral.Request {
 	return astral.Request{ModelID: "profile:1", MaxOutputTokens: 1000, Messages: []astral.Message{astral.User("go")}}
 }
 
+func TestUnfinishedStreamRetainsInitialTextAndDeltas(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"message","content":[{"type":"output_text","text":"initial"}]}}`,
+			`{"type":"response.output_text.delta","output_index":0,"item_id":"message","delta":" and"}`,
+			`{"type":"response.output_text.delta","output_index":0,"item_id":"message","delta":" partial"}`,
+		} {
+			fmt.Fprintf(w, "data: %s\n\n", event)
+		}
+	}))
+	defer server.Close()
+	cfg := config()
+	cfg.BaseURL = server.URL
+	m, err := responses.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := m.Stream(t.Context(), request(), nil)
+	if !errors.Is(err, astral.ErrIncompleteResponse) || len(reply.Message.Content) != 1 || reply.Message.Content[0].Text != "initial and partial" {
+		t.Fatalf("incomplete stream lost content: %+v, err = %v", reply.Message, err)
+	}
+}
+
 func TestPromptCacheKeyIsUsedOnlyByCodexExecution(t *testing.T) {
 	const sessionID = "stable-codex-session"
 	for _, test := range []struct {

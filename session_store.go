@@ -9,11 +9,16 @@ import (
 	"time"
 )
 
-func (s *Session) appendLocked(ctx context.Context, drafts ...Entry) ([]Entry, error) {
+func (s *Session) appendLocked(ctx context.Context, drafts ...Entry) error {
 	return s.commitLocked(ctx, drafts, nil)
 }
 
-func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []AttemptMutation) ([]Entry, error) {
+func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []AttemptMutation) error {
+	_, err := s.commitEntriesLocked(ctx, drafts, attempts)
+	return err
+}
+
+func (s *Session) commitEntriesLocked(ctx context.Context, drafts []Entry, attempts []AttemptMutation) ([]Entry, error) {
 	var entries []Entry
 	var err error
 	if len(drafts) > 0 {
@@ -52,7 +57,7 @@ func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []A
 	if err != nil {
 		return nil, err
 	}
-	next, _, err := Reduce(s.state, confirmed)
+	next, records, err := ReduceBorrowed(s.state, confirmed)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +68,8 @@ func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []A
 	}
 	compacting := false
 	addedBytes := 0
-	for _, e := range entries {
+	for _, record := range records {
+		e := record.Entry
 		if e.IsHistory() {
 			s.windowIndex[e.ID] = len(s.window)
 			s.window = append(s.window, e)
@@ -76,7 +82,7 @@ func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []A
 	if compacting {
 		s.pruneWindow()
 	} else {
-		s.measureWindow(addedBytes, false)
+		s.windowBytes += addedBytes
 	}
 	close(s.changed)
 	s.changed = make(chan struct{})
@@ -89,7 +95,7 @@ func (s *Session) commitLocked(ctx context.Context, drafts []Entry, attempts []A
 			s.publishLocked(Event{Type: EventToolEnd, EntryID: e.ID, RunID: e.RunID, TurnID: e.TurnID, ToolCallID: e.Tool.Invocation.Call.ID, ExecutionID: e.Tool.Invocation.ExecutionID})
 		}
 	}
-	return clone(entries), nil
+	return entries, nil
 }
 
 // prepareEntriesLocked admits a draft without mutating state or writing it.
@@ -139,29 +145,18 @@ func (s *Session) prepareEntriesLocked(drafts []Entry) ([]Entry, error) {
 	}
 	return entries, nil
 }
-func (s *Session) append(ctx context.Context, entries ...Entry) ([]Entry, error) {
+func (s *Session) append(ctx context.Context, entries ...Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.appendLocked(ctx, entries...)
 }
-func (s *Session) measureWindow(added int, recount bool) {
-	if !recount {
-		s.windowBytes += added
-		return
-	}
-	s.windowBytes = 0
-	for _, e := range s.window {
-		b, _ := json.Marshal(e)
-		s.windowBytes += len(b)
-	}
-}
-func (s *Session) setWindow(entries []Entry) {
+func (s *Session) setWindow(entries []Entry, size int) {
 	s.window = entries
-	s.windowIndex = map[string]int{}
+	s.windowBytes = size
+	s.windowIndex = make(map[string]int, len(entries))
 	for i, e := range entries {
 		s.windowIndex[e.ID] = i
 	}
-	s.measureWindow(0, true)
 }
 func (s *Session) pruneWindow() {
 	p := s.state.Branch
@@ -182,14 +177,14 @@ func (s *Session) pruneWindow() {
 			out = append(out, e)
 		}
 	}
-	s.setWindow(out)
+	s.setWindow(out, encodedEntriesSize(out))
 }
-func (s *Session) loadWindow(ctx context.Context, state RuntimeState) ([]Entry, error) {
-	entries, err := loadContextWindow(ctx, s.config.Store, state.RolloutID, state.Branch, s.config.MaxContextBytes)
+func (s *Session) loadWindow(ctx context.Context, state RuntimeState) ([]Entry, int, error) {
+	entries, size, err := loadContextWindow(ctx, s.config.Store, state.RolloutID, state.Branch, s.config.MaxContextBytes)
 	if err == nil {
 		err = validateWindowBodies(entries)
 	}
-	return entries, err
+	return entries, size, err
 }
 
 // ReadContext projects one immutable node's bounded context, independent of a
@@ -205,32 +200,63 @@ func ReadContext(ctx context.Context, store Store, rolloutID, headID string, max
 	if head.Projection == nil || head.Projection.HeadID != headID {
 		return Context{}, fmt.Errorf("%w: context head is not a history node", ErrCorrupt)
 	}
-	entries, err := loadContextWindow(ctx, store, rolloutID, *head.Projection, maxBytes)
+	entries, _, err := loadContextWindow(ctx, store, rolloutID, *head.Projection, maxBytes)
 	if err != nil {
 		return Context{}, err
 	}
 	return project(entries)
 }
 
-func loadContextWindow(ctx context.Context, store Store, rolloutID string, p Projection, maxBytes int) ([]Entry, error) {
-	if p.HeadID == "" {
-		return nil, nil
+// A Store with encoded records can report their size when decoding them. Other
+// Stores keep the same byte budget by measuring the entries once after reading.
+type sizedEntryStore interface {
+	GetSized(context.Context, string, string) (Record, int, error)
+	ScanSized(context.Context, string, Query) (Page, int, error)
+}
+
+func encodedEntrySize(entry Entry) int {
+	data, _ := json.Marshal(entry)
+	return len(data)
+}
+
+func encodedEntriesSize(entries []Entry) int {
+	var size int
+	for _, entry := range entries {
+		size += encodedEntrySize(entry)
 	}
+	return size
+}
+
+func loadContextWindow(ctx context.Context, store Store, rolloutID string, p Projection, maxBytes int) ([]Entry, int, error) {
+	if p.HeadID == "" {
+		return nil, 0, nil
+	}
+	sized, _ := store.(sizedEntryStore)
 	seen := map[string]bool{}
 	var entries []Entry
 	size := 0
 	cursor := ""
 	for {
-		page, err := store.Scan(ctx, rolloutID, Query{PathHead: p.HeadID, StopID: p.ThroughID, Cursor: cursor, Limit: DefaultPageSize, MaxBytes: 2 * maxBytes})
+		query := Query{PathHead: p.HeadID, StopID: p.ThroughID, Cursor: cursor, Limit: DefaultPageSize, MaxBytes: 2 * maxBytes}
+		var page Page
+		var pageBytes int
+		var err error
+		if sized != nil {
+			page, pageBytes, err = sized.ScanSized(ctx, rolloutID, query)
+		} else {
+			page, err = store.Scan(ctx, rolloutID, query)
+			for _, record := range page.Records {
+				pageBytes += encodedEntrySize(record.Entry)
+			}
+		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		size += pageBytes
+		if size > 2*maxBytes {
+			return nil, 0, ErrBudget
 		}
 		for _, r := range page.Records {
-			b, _ := json.Marshal(r.Entry)
-			size += len(b)
-			if size > 2*maxBytes {
-				return nil, ErrBudget
-			}
 			entries = append(entries, r.Entry)
 			seen[r.Entry.ID] = true
 		}
@@ -247,20 +273,27 @@ func loadContextWindow(ctx context.Context, store Store, rolloutID string, p Pro
 		if id == "" || seen[id] {
 			continue
 		}
-		r, err := store.Get(ctx, rolloutID, id)
-		if err != nil {
-			return nil, err
+		var r Record
+		var entryBytes int
+		var err error
+		if sized != nil {
+			r, entryBytes, err = sized.GetSized(ctx, rolloutID, id)
+		} else {
+			r, err = store.Get(ctx, rolloutID, id)
+			entryBytes = encodedEntrySize(r.Entry)
 		}
-		b, _ := json.Marshal(r.Entry)
-		size += len(b)
+		if err != nil {
+			return nil, 0, err
+		}
+		size += entryBytes
 		if size > 2*maxBytes {
-			return nil, ErrBudget
+			return nil, 0, ErrBudget
 		}
 		entries = append(entries, r.Entry)
 		seen[id] = true
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Sequence < entries[j].Sequence })
-	return entries, nil
+	return entries, size, nil
 }
 
 // State returns the exact bounded checkpoint, not a model-generated summary.
@@ -297,12 +330,12 @@ func (s *Session) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	window, err := s.loadWindow(ctx, state)
+	window, size, err := s.loadWindow(ctx, state)
 	if err != nil {
 		return err
 	}
 	s.state = state
-	s.setWindow(window)
+	s.setWindow(window, size)
 	close(s.changed)
 	s.changed = make(chan struct{})
 	return nil

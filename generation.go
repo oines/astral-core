@@ -125,7 +125,7 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 			commitCtx = ctx
 		}
 		s.mu.Lock()
-		_, recordErr := s.commitLocked(commitCtx, entries, []AttemptMutation{{ID: attemptID, Finish: &outcome}})
+		recordErr := s.commitLocked(commitCtx, entries, []AttemptMutation{{ID: attemptID, Finish: &outcome}})
 		s.mu.Unlock()
 		finish()
 		if recordErr != nil {
@@ -251,8 +251,11 @@ func (s *Session) publishAttempt(kind EventType, status AttemptStatus) {
 // Recovery belongs to the complete turn boundary, outside the HTTP retry loop.
 // The failed generation has committed no assistant/tool calls. Already executed
 // tools and consumed inputs remain committed and are never executed again.
-func (s *Session) generateWithRecovery(ctx context.Context, run *Run, turnID string, step preparedStep) (Frame, error) {
-	frame, err := s.generate(ctx, run, turnID, step)
+func (s *Session) generateWithRecovery(ctx context.Context, run *Run, turnID string, step *preparedStep) (Frame, error) {
+	frame, err := s.generate(ctx, run, turnID, *step)
+	// The caller can wait for tools, and overflow recovery prepares another
+	// request. Release the old request and its encoded body before either.
+	*step = preparedStep{}
 	var failure *ModelError
 	if s.config.Compaction.Disabled || !errors.As(err, &failure) || !failure.ContextOverflow || ctx.Err() != nil {
 		return frame, err

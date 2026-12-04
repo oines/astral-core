@@ -431,6 +431,10 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 	return reply, models.ModelError(err)
 }
 
+func (m *Model) CanRecoverRequest(cause error) bool {
+	return models.IsEncryptedReasoningError(cause)
+}
+
 func (m *Model) RecoverRequest(ctx context.Context, req core.Request, cause error) (core.Request, bool, error) {
 	return m.client.RecoverRequest(ctx, req, cause)
 }

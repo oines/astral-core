@@ -52,7 +52,7 @@ func (s *Session) pendingApprovalsLocked() []PendingApproval {
 			continue
 		}
 		for _, work := range s.state.Tools {
-			if work.Prepared == nil || work.Prepared.Tool.Invocation.ExecutionID != execution || work.Result != nil || work.Control != nil || work.Unresolved != nil {
+			if work.Prepared == nil || work.Prepared.Tool == nil || work.Prepared.Tool.Invocation.ExecutionID != execution || work.Result != nil || work.Control != nil || work.Unresolved != nil {
 				continue
 			}
 			out = append(out, PendingApproval{ID: record.ID, Invocation: work.Prepared.Tool.Invocation, Request: record.Request})
@@ -82,7 +82,7 @@ func (s *Session) DecideApproval(ctx context.Context, id string, decision Approv
 	}
 	for _, p := range s.pendingApprovalsLocked() {
 		if p.ID == id {
-			_, err := s.appendLocked(ctx, Entry{Kind: EntryApprovalDecided, Approval: &ApprovalRecord{ID: id, ExecutionID: p.Invocation.ExecutionID, Request: p.Request, Decision: &decision}})
+			err := s.appendLocked(ctx, Entry{Kind: EntryApprovalDecided, Approval: &ApprovalRecord{ID: id, ExecutionID: p.Invocation.ExecutionID, Request: p.Request, Decision: &decision}})
 			return err
 		}
 	}
@@ -108,7 +108,7 @@ func (s *Session) awaitApproval(ctx context.Context, inv Invocation, request App
 		}
 		if !exists {
 			id := newID()
-			_, err := s.appendLocked(ctx, Entry{Kind: EntryApprovalRequested, RunID: inv.RunID, TurnID: inv.TurnID, Approval: &ApprovalRecord{ID: id, ExecutionID: inv.ExecutionID, Request: request}})
+			err := s.appendLocked(ctx, Entry{Kind: EntryApprovalRequested, RunID: inv.RunID, TurnID: inv.TurnID, Approval: &ApprovalRecord{ID: id, ExecutionID: inv.ExecutionID, Request: request}})
 			if err != nil {
 				s.mu.Unlock()
 				return ApprovalDecision{}, err

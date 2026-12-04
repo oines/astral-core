@@ -29,25 +29,32 @@ func (st *Store) LoadState(ctx context.Context, id string) (core.RuntimeState, e
 }
 
 func (st *Store) Get(ctx context.Context, id, key string) (core.Record, error) {
+	record, _, err := st.GetSized(ctx, id, key)
+	return record, err
+}
+
+// GetSized also reports the decoded JSON entry size, without its projection.
+func (st *Store) GetSized(ctx context.Context, id, key string) (core.Record, int, error) {
 	tx, err := st.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return core.Record{}, err
+		return core.Record{}, 0, err
 	}
 	defer tx.Rollback()
 	var payload, projection []byte
 	err = tx.QueryRowContext(ctx, `SELECT e.payload,e.projection FROM entries e JOIN rollouts r ON r.id=e.rollout_id WHERE e.rollout_id=? AND e.id=? AND r.status='active'`, id, key).Scan(&payload, &projection)
 	if errors.Is(err, sql.ErrNoRows) {
-		return core.Record{}, core.ErrNotFound
+		return core.Record{}, 0, core.ErrNotFound
 	}
 	if err != nil {
-		return core.Record{}, err
+		return core.Record{}, 0, err
 	}
 	st.rows.Add(1)
 	raw, err := hydrate(ctx, tx, packedValue{payload, entry12}, packedValue{projection, projection12})
 	if err != nil {
-		return core.Record{}, err
+		return core.Record{}, 0, err
 	}
-	return decodeRecord(raw[0], raw[1])
+	record, err := decodeRecord(raw[0], raw[1])
+	return record, len(raw[0]), err
 }
 
 func (st *Store) LookupCommit(ctx context.Context, id, key string) (core.Receipt, error) {
@@ -63,6 +70,12 @@ func (st *Store) LookupCommit(ctx context.Context, id, key string) (core.Receipt
 const recordColumns = `e.payload,e.projection,e.payload_size,e.projection_size,e.id,e.seq`
 
 func (st *Store) Scan(ctx context.Context, id string, q core.Query) (core.Page, error) {
+	page, _, err := st.ScanSized(ctx, id, q)
+	return page, err
+}
+
+// ScanSized also reports the sum of decoded JSON entry sizes in the page.
+func (st *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Page, int, error) {
 	limit, maxBytes := core.PageLimits(q.Limit, q.MaxBytes)
 	var query string
 	var args []any
@@ -98,7 +111,7 @@ func (st *Store) Scan(ctx context.Context, id string, q core.Query) (core.Page, 
 		if q.Cursor != "" {
 			seq, err := strconv.ParseUint(q.Cursor, 10, 63)
 			if err != nil {
-				return core.Page{}, core.ErrInvalid
+				return core.Page{}, 0, core.ErrInvalid
 			}
 			if q.Reverse {
 				query += ` AND e.seq<?`
@@ -116,27 +129,27 @@ func (st *Store) Scan(ctx context.Context, id string, q core.Query) (core.Page, 
 	}
 	tx, err := st.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
 	defer tx.Rollback()
-	page, err := st.readRecords(ctx, tx, query, args, limit, maxBytes, q.PathHead != "", q.StopID)
+	page, entryBytes, err := st.readRecords(ctx, tx, query, args, limit, maxBytes, q.PathHead != "", q.StopID)
 	if err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
 	if len(page.Records) == 0 {
 		var one int
 		err = tx.QueryRowContext(ctx, `SELECT 1 FROM rollouts WHERE id=? AND status='active'`, id).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) || q.PathHead != "" && err == nil {
-			return core.Page{}, core.ErrNotFound
+			return core.Page{}, 0, core.ErrNotFound
 		}
 	}
-	return page, err
+	return page, entryBytes, err
 }
 
-func (st *Store) readRecords(ctx context.Context, tx *sql.Tx, query string, args []any, limit, maxBytes int, path bool, stop string) (core.Page, error) {
+func (st *Store) readRecords(ctx context.Context, tx *sql.Tx, query string, args []any, limit, maxBytes int, path bool, stop string) (core.Page, int, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
 	defer rows.Close()
 	values := []packedValue{}
@@ -148,28 +161,28 @@ func (st *Store) readRecords(ctx context.Context, tx *sql.Tx, query string, args
 		var id sql.NullString
 		var seq uint64
 		if err = rows.Scan(&payload, &projection, &payloadSize, &projectionSize, &id, &seq); err != nil {
-			return core.Page{}, err
+			return core.Page{}, 0, err
 		}
 		st.rows.Add(1)
 		if !id.Valid || !payloadSize.Valid || !projectionSize.Valid || payloadSize.Int64 <= 0 || projectionSize.Int64 < 0 {
-			return core.Page{}, core.ErrCorrupt
+			return core.Page{}, 0, core.ErrCorrupt
 		}
 		n := payloadSize.Int64 + int64(len(`{"entry":}`))
 		if projectionSize.Int64 > 0 {
 			n += projectionSize.Int64 + int64(len(`,"projection":`))
 		}
 		if n <= 0 {
-			return core.Page{}, core.ErrCorrupt
+			return core.Page{}, 0, core.ErrCorrupt
 		}
 		if len(values)/2 == limit || n > int64(maxBytes-size) {
 			if len(values) == 0 {
-				return core.Page{}, core.ErrBudget
+				return core.Page{}, 0, core.ErrBudget
 			}
 			more = true
 			break
 		}
 		if path && len(projection) == 0 {
-			return core.Page{}, core.ErrNotFound
+			return core.Page{}, 0, core.ErrNotFound
 		}
 		values = append(values, packedValue{payload, entry12}, packedValue{projection, projection12})
 		size += int(n)
@@ -178,21 +191,34 @@ func (st *Store) readRecords(ctx context.Context, tx *sql.Tx, query string, args
 		}
 	}
 	if err = rows.Err(); err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
 	if err = rows.Close(); err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
-	raw, err := hydrate(ctx, tx, values...)
+	hydration, err := prepareHydration(ctx, tx, values)
 	if err != nil {
-		return core.Page{}, err
+		return core.Page{}, 0, err
 	}
 	page := core.Page{}
-	for i := 0; i < len(raw); i += 2 {
-		r, err := decodeRecord(raw[i], raw[i+1])
+	if len(hydration.packs) > 0 {
+		page.Records = make([]core.Record, 0, len(hydration.packs)/2)
+	}
+	entryBytes := 0
+	for i := 0; i < len(hydration.packs); i += 2 {
+		payload, err := hydration.decode(i, entry12)
 		if err != nil {
-			return core.Page{}, err
+			return core.Page{}, 0, err
 		}
+		projection, err := hydration.decode(i+1, projection12)
+		if err != nil {
+			return core.Page{}, 0, err
+		}
+		r, err := decodeRecord(payload, projection)
+		if err != nil {
+			return core.Page{}, 0, err
+		}
+		entryBytes += len(payload)
 		page.Records = append(page.Records, r)
 	}
 	if more {
@@ -203,7 +229,7 @@ func (st *Store) readRecords(ctx context.Context, tx *sql.Tx, query string, args
 			page.Next = strconv.FormatUint(last.Sequence, 10)
 		}
 	}
-	return page, nil
+	return page, entryBytes, nil
 }
 
 func (st *Store) Pending(ctx context.Context, id string, q core.PendingQuery) (core.Page, error) {
@@ -237,7 +263,7 @@ func (st *Store) Pending(ctx context.Context, id string, q core.PendingQuery) (c
 		return core.Page{}, err
 	}
 	defer tx.Rollback()
-	page, err := st.readRecords(ctx, tx, query, args, limit, maxBytes, false, "")
+	page, _, err := st.readRecords(ctx, tx, query, args, limit, maxBytes, false, "")
 	if err == nil && len(page.Records) == 0 {
 		var one int
 		err = tx.QueryRowContext(ctx, `SELECT 1 FROM sessions s JOIN rollouts r ON r.id=s.rollout_id WHERE s.id=? AND s.ready=1 AND r.status='active'`, id).Scan(&one)

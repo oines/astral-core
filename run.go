@@ -74,8 +74,7 @@ func (s *Session) begin(ctx context.Context, input *InputRecord) (*Run, InputRec
 		s.mu.Unlock()
 		return nil, InputReceipt{}, ErrBusy
 	}
-	state := s.executionStateLocked()
-	if input == nil && !state.Continuable(state.HasQueuedInputs) {
+	if input == nil && !s.canContinueLocked() {
 		s.mu.Unlock()
 		return nil, InputReceipt{}, ErrNotContinuable
 	}
@@ -89,6 +88,7 @@ func (s *Session) begin(ctx context.Context, input *InputRecord) (*Run, InputRec
 			return nil, InputReceipt{}, err
 		}
 	}
+	queueOnly := input == nil && s.state.LastRun != nil && s.state.LastRun.Status == "cancelled" && s.hasQueuedInputsLocked()
 	runCtx, cancel := context.WithCancel(s.lifetime)
 	run := &Run{id: newID(), ctx: runCtx, cancel: cancel, done: make(chan struct{})}
 	s.active = run
@@ -113,8 +113,8 @@ func (s *Session) begin(ctx context.Context, input *InputRecord) (*Run, InputRec
 	if input != nil {
 		drafts = append(drafts, Entry{Kind: EntryInputQueued, Input: input})
 	}
-	drafts = append(drafts, Entry{Kind: EntryRun, RunID: run.id, Run: &RunRecord{ID: run.id, Status: "started", QueueOnly: input == nil && state.LastRunStatus == "cancelled" && state.HasQueuedInputs}})
-	entries, err := s.appendLocked(ctx, drafts...)
+	drafts = append(drafts, Entry{Kind: EntryRun, RunID: run.id, Run: &RunRecord{ID: run.id, Status: "started", QueueOnly: queueOnly}})
+	entries, err := s.commitEntriesLocked(ctx, drafts, nil)
 	s.mu.Unlock()
 	if err != nil {
 		return abandon(err)
@@ -152,7 +152,7 @@ func (s *Session) drive(ctx context.Context, run *Run) {
 		}
 		var err error
 		if last := s.state.LastRun; last == nil || last.ID != run.id || last.Status != status || last.EndReason != endReason {
-			_, err = s.appendLocked(cleanup, Entry{Kind: EntryRun, RunID: run.id, Run: &record})
+			err = s.appendLocked(cleanup, Entry{Kind: EntryRun, RunID: run.id, Run: &record})
 		}
 		runErr = errors.Join(runErr, err)
 		if err != nil {
@@ -164,7 +164,7 @@ func (s *Session) drive(ctx context.Context, run *Run) {
 		if status == "completed" && endReason != "" && !s.closed && s.lifetime.Err() == nil && (s.state.PendingInputs[InputSteer]+s.state.PendingInputs[InputFollowUp] > 0) {
 			nextCtx, nextCancel := context.WithCancel(s.lifetime)
 			next = &Run{id: newID(), ctx: nextCtx, cancel: nextCancel, done: make(chan struct{})}
-			_, err = s.appendLocked(cleanup, Entry{Kind: EntryRun, RunID: next.id, Run: &RunRecord{ID: next.id, Status: "started"}})
+			err = s.appendLocked(cleanup, Entry{Kind: EntryRun, RunID: next.id, Run: &RunRecord{ID: next.id, Status: "started"}})
 			if err != nil {
 				nextCancel()
 				next = nil
@@ -189,11 +189,14 @@ func (s *Session) drive(ctx context.Context, run *Run) {
 		run.cancel()
 		close(run.done)
 	}()
-	state := s.executionSnapshot()
-	natural := state.QueueOnly || state.Last == nil || state.Last.Message.Role == RoleAssistant
-	if state.Last != nil && state.Last.Message.Role == RoleAssistant && state.controlEnd() == nil && len(state.Last.Message.ToolCalls()) > 0 {
+	s.mu.Lock()
+	last := s.lastMessageLocked()
+	natural := (s.state.LastRun != nil && s.state.LastRun.QueueOnly) || last == nil || last.Message.Role == RoleAssistant
+	resumeBatch := last != nil && last.Message.Role == RoleAssistant && s.controlEndLocked(last) == nil && len(last.Message.ToolCalls()) > 0
+	s.mu.Unlock()
+	if resumeBatch {
 		var batch batchOutcome
-		batch, runErr = s.executeBatch(ctx, run, *state.Last)
+		batch, runErr = s.executeBatch(ctx, run, Frame{ID: last.ID, TurnID: last.TurnID, Message: *last.Message})
 		if runErr != nil {
 			return
 		}
@@ -245,7 +248,7 @@ func (s *Session) drive(ctx context.Context, run *Run) {
 		step, _, runErr = s.prepareStep(ctx, prepareOptions{runID: run.id, turnID: turnID, natural: natural, reason: "boundary", generation: true})
 		if runErr == nil {
 			var assistant Frame
-			assistant, runErr = s.generateWithRecovery(ctx, run, turnID, step)
+			assistant, runErr = s.generateWithRecovery(ctx, run, turnID, &step)
 			if runErr == nil {
 				natural = true
 				endReason = ""

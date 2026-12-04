@@ -72,57 +72,62 @@ func (s ExecutionState) controlEnd() *RunEnd {
 	return nil
 }
 
-func (s *Session) executionSnapshot() ExecutionState {
+func (s *Session) hasQueuedInputsLocked() bool {
+	return s.state.PendingInputs[InputSteer]+s.state.PendingInputs[InputFollowUp] > 0
+}
+
+func (s *Session) canContinueLocked() bool {
+	if s.hasQueuedInputsLocked() {
+		return true
+	}
+	last := s.lastMessageLocked()
+	if last == nil || last.Message == nil {
+		return false
+	}
+	if last.Message.Role == RoleUser {
+		return true
+	}
+	if last.Message.Role != RoleAssistant || s.controlEndLocked(last) != nil ||
+		(s.state.LastRun != nil && s.state.LastRun.Status == "completed") {
+		return false
+	}
+	for _, part := range last.Message.Content {
+		if part.Type != "tool_call" || part.ToolCall == nil {
+			continue
+		}
+		state := s.toolStateLocked(last.ID, part.ToolCall.ID)
+		if state.result != nil && (state.result.Tool == nil || state.result.Tool.Result == nil) ||
+			state.control != nil && (state.control.Tool == nil || state.control.Tool.Control == nil) {
+			return false
+		}
+		if state.unresolved != nil || state.result == nil || state.result.Tool.NeedsResolution || !state.result.Tool.Result.Terminate {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) controlEndLocked(last *Entry) *RunEnd {
+	if last == nil || last.Message == nil {
+		return nil
+	}
+	for _, part := range last.Message.Content {
+		if part.Type == "tool_call" && part.ToolCall != nil {
+			if control := s.toolStateLocked(last.ID, part.ToolCall.ID).control; control != nil && control.Tool != nil {
+				return control.Tool.Control
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) batchTools() []ToolDefinition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.executionStateLocked()
-}
-func (s *Session) executionStateLocked() ExecutionState {
-	c := s.configurationLocked()
-	out := ExecutionState{ID: s.id, Configuration: c, Calls: map[string]CallState{}}
-	out.HasQueuedInputs = s.state.PendingInputs[InputSteer]+s.state.PendingInputs[InputFollowUp] > 0
-	if s.state.LastRun != nil {
-		out.LastRunStatus = s.state.LastRun.Status
-		out.LastRunEndReason = s.state.LastRun.EndReason
-		out.QueueOnly = s.state.LastRun.QueueOnly
-	}
-	if e := s.lastMessageLocked(); e != nil {
-		out.Last = &Frame{ID: e.ID, TurnID: e.TurnID, Message: *e.Message}
-		if i, ok := s.windowIndex[s.state.Branch.BatchConfigurationID]; ok && s.window[i].Configuration != nil {
-			out.BatchTools = s.window[i].Configuration.Tools
-		}
-		for _, call := range e.Message.ToolCalls() {
-			st := s.toolStateLocked(e.ID, call.ID)
-			v := CallState{}
-			if st.prepared != nil {
-				v.Invocation = st.prepared.Tool.Invocation
-				v.Prepared = true
-			}
-			if st.authorized != nil {
-				v.Decision = st.authorized.Tool.Decision
-			}
-			if st.started != nil {
-				v.Started = true
-				v.Invocation = st.started.Tool.Invocation
-			}
-			if st.completed != nil {
-				v.Completed = st.completed.Tool.Result
-			}
-			if st.result != nil {
-				v.Result = st.result.Tool.Result
-				v.Invocation = st.result.Tool.Invocation
-				v.NeedsResolution = st.result.Tool.NeedsResolution
-			}
-			if st.control != nil {
-				v.Control = st.control.Tool.Control
-				v.Invocation = st.control.Tool.Invocation
-			}
-			if st.unresolved != nil {
-				v.NeedsResolution = true
-				v.Invocation = st.unresolved.Tool.Invocation
-			}
-			out.Calls[call.ID] = v
+	if i, ok := s.windowIndex[s.state.Branch.BatchConfigurationID]; ok && s.window[i].Configuration != nil {
+		if tools := s.window[i].Configuration.Tools; tools != nil {
+			return tools
 		}
 	}
-	return clone(out)
+	return s.configurationLocked().Tools
 }

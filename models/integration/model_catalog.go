@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const modelsDevURL = "https://models.dev/api.json"
@@ -39,8 +40,9 @@ type catalogRefresh struct {
 }
 
 type catalogSnapshot struct {
-	FetchedAt time.Time
-	bySlug    map[string][]catalogEntry
+	FetchedAt    time.Time
+	bySlug       map[string][]*catalogEntry
+	byFoldedSlug map[string][]*catalogEntry
 }
 
 type catalogProvider struct {
@@ -51,7 +53,7 @@ type catalogEntry struct {
 	Provider string
 	ID       string
 	Name     string
-	Values   map[string]json.RawMessage
+	Values   catalogValues
 }
 
 type catalogCache struct {
@@ -163,19 +165,19 @@ func (c *ModelCatalog) fetch(ctx context.Context, at time.Time) (*catalogSnapsho
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(catalogCache{Version: 1, FetchedAt: at, Data: data})
-	if err != nil {
-		return nil, err
-	}
 	if c.path != "" {
-		if err = writeCatalogCache(c.path, encoded); err != nil {
+		if err = writeCatalogCache(c.path, at, data); err != nil {
 			return snapshot, fmt.Errorf("write models.dev cache: %w", err)
 		}
 	}
 	return snapshot, nil
 }
 
-func writeCatalogCache(path string, data []byte) error {
+func writeCatalogCache(path string, at time.Time, data []byte) error {
+	stamp, err := at.MarshalJSON()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -184,7 +186,14 @@ func writeCatalogCache(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err == nil {
+	// The catalog body was already validated. Stream it directly into the
+	// cache envelope without allocating another copy of the response.
+	for _, part := range [][]byte{[]byte(`{"version":1,"fetched_at":`), stamp, []byte(`,"data":`), data, []byte("}")} {
+		if _, err = file.Write(part); err != nil {
+			break
+		}
+	}
+	if err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
@@ -201,8 +210,7 @@ func parseModelCatalog(data []byte, at time.Time) (*catalogSnapshot, error) {
 	if err := json.Unmarshal(data, &providers); err != nil || len(providers) == 0 {
 		return nil, fmt.Errorf("invalid models.dev catalog")
 	}
-	snapshot := &catalogSnapshot{FetchedAt: at, bySlug: map[string][]catalogEntry{}}
-	count := 0
+	var entries []catalogEntry
 	for providerID, provider := range providers {
 		if provider.Models == nil {
 			continue
@@ -212,26 +220,41 @@ func parseModelCatalog(data []byte, at time.Time) (*catalogSnapshot, error) {
 			if err != nil {
 				return nil, fmt.Errorf("models.dev %s/%s: %w", providerID, id, err)
 			}
-			slug := modelSlug(entry.ID)
-			if slug != "" {
-				snapshot.bySlug[slug] = append(snapshot.bySlug[slug], entry)
-				count++
+			if modelSlug(entry.ID) != "" {
+				entries = append(entries, entry)
 			}
 		}
 	}
-	if count == 0 {
+	if len(entries) == 0 {
 		return nil, fmt.Errorf("models.dev catalog contains no models")
 	}
-	for slug := range snapshot.bySlug {
-		sort.Slice(snapshot.bySlug[slug], func(i, j int) bool {
-			a, b := snapshot.bySlug[slug][i], snapshot.bySlug[slug][j]
-			if a.Provider != b.Provider {
-				return a.Provider < b.Provider
-			}
-			return a.ID < b.ID
-		})
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := &entries[i], &entries[j]
+		if a.Provider != b.Provider {
+			return a.Provider < b.Provider
+		}
+		return a.ID < b.ID
+	})
+	snapshot := &catalogSnapshot{FetchedAt: at, bySlug: map[string][]*catalogEntry{}, byFoldedSlug: map[string][]*catalogEntry{}}
+	for i := range entries {
+		entry := &entries[i]
+		slug := modelSlug(entry.ID)
+		folded := foldCatalogSlug(slug)
+		snapshot.bySlug[slug] = append(snapshot.bySlug[slug], entry)
+		snapshot.byFoldedSlug[folded] = append(snapshot.byFoldedSlug[folded], entry)
 	}
 	return snapshot, nil
+}
+
+// Use the same Unicode case-folding classes as strings.EqualFold.
+func foldCatalogSlug(slug string) string {
+	return strings.Map(func(r rune) rune {
+		key := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			key = max(key, next)
+		}
+		return key
+	}, slug)
 }
 
 // modelSlug preserves the original spelling. Catalog lookup tries this exact
@@ -249,7 +272,7 @@ func parseCatalogEntry(provider, id string, data json.RawMessage) (catalogEntry,
 	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
 		return catalogEntry{}, fmt.Errorf("invalid model object")
 	}
-	entry := catalogEntry{Provider: provider, ID: id, Name: id, Values: map[string]json.RawMessage{}}
+	entry := catalogEntry{Provider: provider, ID: id, Name: id}
 	var declaredID, name string
 	_ = json.Unmarshal(fields["id"], &declaredID)
 	_ = json.Unmarshal(fields["name"], &name)
@@ -261,98 +284,27 @@ func parseCatalogEntry(provider, id string, data json.RawMessage) (catalogEntry,
 	} else {
 		entry.Name = entry.ID
 	}
-	var limits map[string]json.RawMessage
+	var limits, modalities, cost map[string]json.RawMessage
 	_ = json.Unmarshal(fields["limit"], &limits)
-	for from, to := range map[string]string{"context": "context_window", "input": "max_input_tokens", "output": "max_output_tokens"} {
-		if data, present := limits[from]; present {
-			var number int
-			if isNull(data) || valueFromJSON(data, &number) && number >= 0 {
-				entry.Values[to] = data
-			}
-		}
-	}
-	if isNull(fields["tool_call"]) {
-		entry.Values["tool_calling"] = raw(nil)
-	} else if value, ok := explicitBool(fields["tool_call"]); ok {
-		entry.Values["tool_calling"] = capabilityStatus(value)
-	}
-	var modalities map[string]json.RawMessage
 	_ = json.Unmarshal(fields["modalities"], &modalities)
-	if isNull(modalities["input"]) {
-		entry.Values["images"] = raw(nil)
-	} else if inputs, ok := stringList(modalities["input"]); ok {
-		entry.Values["images"] = capabilityStatus(containsString(inputs, "image"))
-	}
-	var cost map[string]json.RawMessage
 	_ = json.Unmarshal(fields["cost"], &cost)
-	for from, to := range map[string]string{"input": "input_price", "output": "output_price"} {
-		var value float64
-		if isNull(cost[from]) {
-			entry.Values[to] = raw(nil)
-		} else if data := cost[from]; len(data) > 0 && json.Unmarshal(data, &value) == nil && value >= 0 {
-			entry.Values[to] = raw(value)
-		}
+	entry.Values = catalogValues{
+		context:     parseCatalogNumber[int](limits["context"]),
+		input:       parseCatalogNumber[int](limits["input"]),
+		output:      parseCatalogNumber[int](limits["output"]),
+		inputPrice:  parseCatalogNumber[float64](cost["input"]),
+		outputPrice: parseCatalogNumber[float64](cost["output"]),
+		toolCalling: parseCatalogBool(fields["tool_call"]),
+		reasoning:   parseCatalogReasoning(fields["reasoning"], fields["reasoning_options"]),
 	}
-	if isNull(fields["reasoning"]) {
-		entry.Values["reasoning"] = raw(nil)
-	} else if reasoning := catalogReasoning(fields); len(reasoning) > 0 {
-		entry.Values["reasoning"] = raw(reasoning)
+	if input := modalities["input"]; isNull(input) {
+		entry.Values.images = catalogNull
+	} else if inputs, ok := stringList(input); ok {
+		entry.Values.images = catalogBoolean(containsString(inputs, "image"))
 	}
 	// Response/replay hints belong to the interface that published them. Do not
 	// infer them from a slug match onto an unrelated custom connection.
 	return entry, nil
-}
-
-func catalogReasoning(fields map[string]json.RawMessage) map[string]json.RawMessage {
-	caps := map[string]json.RawMessage{}
-	if value, ok := explicitBool(fields["reasoning"]); ok {
-		caps["supported"] = raw(value)
-		if !value {
-			caps["toggle"], caps["disable"], caps["budget"], caps["efforts"] = raw(false), raw(false), raw(false), raw([]string{})
-			return caps
-		}
-	}
-	optionsData, present := fields["reasoning_options"]
-	if !present {
-		return caps
-	}
-	if isNull(optionsData) {
-		caps["toggle"], caps["disable"], caps["budget"], caps["efforts"] = raw(nil), raw(nil), raw(nil), raw(nil)
-		return caps
-	}
-	var options []struct {
-		Type   string          `json:"type"`
-		Values json.RawMessage `json:"values"`
-		Min    json.RawMessage `json:"min"`
-		Max    json.RawMessage `json:"max"`
-	}
-	if json.Unmarshal(optionsData, &options) != nil || options == nil {
-		return caps
-	}
-	caps["toggle"], caps["disable"], caps["budget"], caps["efforts"] = raw(false), raw(false), raw(false), raw([]string{})
-	for _, option := range options {
-		switch option.Type {
-		case "toggle":
-			caps["toggle"], caps["disable"] = raw(true), raw(true)
-		case "effort":
-			if isNull(option.Values) || len(option.Values) == 0 {
-				caps["efforts"] = raw(nil)
-			} else if values, ok := stringList(option.Values); ok {
-				caps["efforts"] = raw(values)
-			}
-		case "budget_tokens":
-			caps["budget"] = raw(true)
-			for key, data := range map[string]json.RawMessage{"min_budget": option.Min, "max_budget": option.Max} {
-				var number int
-				// Negative sentinels are provider-specific. They are not a
-				// numeric range and do not establish a generic dynamic mode.
-				if isNull(data) || valueFromJSON(data, &number) && number >= 0 {
-					caps[key] = data
-				}
-			}
-		}
-	}
-	return caps
 }
 
 func positiveInteger(data json.RawMessage) (int, bool) {

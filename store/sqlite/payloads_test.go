@@ -54,6 +54,52 @@ func payloadCount(t *testing.T, st *Store) int {
 	return n
 }
 
+func TestPageHydrationReleasesOnlyBlobsWithNoRemainingReferences(t *testing.T) {
+	ctx := t.Context()
+	st := payloadStore(t)
+	shared, unique := strings.Repeat("shared", 1000), strings.Repeat("unique", 1000)
+	first, last := core.User(shared), core.User(shared)
+	first.Content = append(first.Content, core.Text(shared)...)
+	first.Content = append(first.Content, core.Text(unique)...)
+	payloadCommit(t, st, "s", []core.Entry{
+		{ID: "first", Kind: core.EntryMessage, ParentID: "config", Message: &first},
+		{ID: "last", Kind: core.EntryMessage, ParentID: "first", Message: &last},
+	}, nil)
+	tx, err := st.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var values []packedValue
+	for _, id := range []string{"first", "last"} {
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, "SELECT payload FROM entries WHERE rollout_id='r' AND id=?", id).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		values = append(values, packedValue{raw, entry12})
+	}
+	h, err := prepareHydration(ctx, tx, values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.blobs) != 2 {
+		t.Fatalf("page did not reuse its shared blob: loaded %d blobs", len(h.blobs))
+	}
+	for i, want := range []core.Message{first, last} {
+		raw, err := h.decode(i, entry12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := decodeRecord(raw, nil)
+		if err != nil || record.Entry.Message == nil || !reflect.DeepEqual(*record.Entry.Message, want) {
+			t.Fatalf("decode record %d did not restore its text: %v", i, err)
+		}
+		if len(h.blobs) != 1-i || i == 0 && string(h.blobs[hash12([]byte(shared))]) != shared {
+			t.Fatalf("record %d retained the wrong set of payloads", i)
+		}
+	}
+}
+
 func TestPayloadSharingQueueRevisionAndDetachedOwnership(t *testing.T) {
 	ctx := context.Background()
 	st := payloadStore(t)

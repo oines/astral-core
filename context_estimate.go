@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding"
 	"encoding/hex"
+	"slices"
 )
 
 type contextUsageAnchor struct {
@@ -15,9 +16,11 @@ type contextUsageAnchor struct {
 }
 
 func cloneContext(view Context) Context {
-	owned := clone(view)
-	owned.anchor = view.anchor
-	return owned
+	view.Request = cloneRequest(view.Request)
+	view.Selection = clone(view.Selection)
+	view.Sources = slices.Clone(view.Sources)
+	view.facts = nil
+	return view
 }
 
 // The usage fingerprint describes model-visible input. Decoding controls and

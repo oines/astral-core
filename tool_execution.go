@@ -13,12 +13,8 @@ type batchOutcome struct {
 }
 
 func (a *Session) executeBatch(ctx context.Context, run *Run, assistant Frame) (batchOutcome, error) {
-	state := a.executionSnapshot()
 	definitions := map[string]ToolDefinition{}
-	declarations := state.BatchTools
-	if declarations == nil {
-		declarations = state.Configuration.Tools
-	}
+	declarations := a.batchTools()
 	if err := validateToolBatch(assistant.Message, declarations); err != nil {
 		return batchOutcome{}, err
 	}
@@ -70,8 +66,11 @@ func (a *Session) executeBatch(ctx context.Context, run *Run, assistant Frame) (
 	}
 	// A committed control is the terminal fact. A concurrent cancellation cannot
 	// turn that completed Run into a cancelled one.
-	if end := a.executionSnapshot().controlEnd(); end != nil {
-		return batchOutcome{Natural: true, EndRun: clone(end)}, nil
+	a.mu.Lock()
+	end := a.controlEndLocked(a.lastMessageLocked())
+	a.mu.Unlock()
+	if end != nil {
+		return batchOutcome{Natural: true, EndRun: end}, nil
 	}
 	if err := errors.Join(append(errs, ctx.Err())...); err != nil {
 		return batchOutcome{}, err
@@ -88,27 +87,28 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 			err = fmt.Errorf("tool pipeline panicked: %v", p)
 		}
 	}()
-	snapshot := a.executionSnapshot()
-	state := snapshot.Calls[call.ID]
-	if state.Control != nil {
+	a.mu.Lock()
+	state := a.toolStateLocked(assistant.ID, call.ID)
+	a.mu.Unlock()
+	if state.control != nil {
 		return ToolResult{}, nil
 	}
-	if state.NeedsResolution && state.Result == nil {
-		return ToolResult{}, &UnknownOutcomeError{ExecutionID: state.Invocation.ExecutionID}
+	if state.unresolved != nil {
+		return ToolResult{}, &UnknownOutcomeError{ExecutionID: state.unresolved.Tool.Invocation.ExecutionID}
 	}
-	if state.Result != nil {
-		result = clone(*state.Result)
-		if state.NeedsResolution {
-			return result, &UnknownOutcomeError{ExecutionID: state.Invocation.ExecutionID}
+	if state.result != nil {
+		result = *state.result.Tool.Result
+		if state.result.Tool.NeedsResolution {
+			return result, &UnknownOutcomeError{ExecutionID: state.result.Tool.Invocation.ExecutionID}
 		}
 		return result, nil
 	}
-	inv := Invocation{SessionID: snapshot.ID, RunID: run.id, TurnID: assistant.TurnID, AssistantID: assistant.ID, ExecutionID: newID(), Call: clone(call)}
-	if state.Prepared {
-		inv = clone(state.Invocation)
+	inv := Invocation{SessionID: a.id, RunID: run.id, TurnID: assistant.TurnID, AssistantID: assistant.ID, ExecutionID: newID(), Call: clone(call)}
+	if state.prepared != nil {
+		inv = cloneInvocation(state.prepared.Tool.Invocation)
 	}
-	if state.Started {
-		return ToolResult{}, &UnknownOutcomeError{ExecutionID: inv.ExecutionID}
+	if state.started != nil {
+		return ToolResult{}, &UnknownOutcomeError{ExecutionID: state.started.Tool.Invocation.ExecutionID}
 	}
 	if skip {
 		return a.commitToolResult(ctx, inv, toolFailure("batch_interrupted", "The batch stopped before this call was executed.", OutcomeNotExecuted), false)
@@ -134,7 +134,7 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 	if err != nil {
 		return a.commitToolResult(ctx, inv, toolFailure("invalid_arguments", err.Error(), OutcomeNotExecuted), false)
 	}
-	if !state.Prepared {
+	if state.prepared == nil {
 		if targeted, ok := registered.tool.(TargetedTool); ok {
 			binding, bindErr := bindTool(ctx, targeted, effective)
 			if bindErr != nil {
@@ -148,8 +148,8 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 		}
 	}
 	decision := ToolDecision{}
-	if state.Decision != nil {
-		decision = *state.Decision
+	if state.authorized != nil {
+		decision = *state.authorized.Tool.Decision
 	} else {
 		if a.config.BeforeToolCall != nil {
 			decision, err = beforeTool(ctx, a.config.BeforeToolCall, ToolContext{Invocation: clone(effective), awaitApproval: func(ctx context.Context, request ApprovalRequest) (ApprovalDecision, error) {
@@ -256,20 +256,20 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 func (s *Session) commitToolControl(ctx context.Context, runID string, inv Invocation, end RunEnd) error {
 	cleanup, cancel := persistContext(ctx)
 	defer cancel()
-	_, err := s.append(cleanup, Entry{Kind: EntryToolControl, RunID: runID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, Control: &end}}, Entry{Kind: EntryRun, RunID: runID, Run: &RunRecord{ID: runID, Status: "completed", EndReason: end.Reason}})
+	err := s.append(cleanup, Entry{Kind: EntryToolControl, RunID: runID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, Control: &end}}, Entry{Kind: EntryRun, RunID: runID, Run: &RunRecord{ID: runID, Status: "completed", EndReason: end.Reason}})
 	return err
 }
 func (s *Session) commitToolUnresolved(ctx context.Context, inv Invocation) error {
 	cleanup, cancel := persistContext(ctx)
 	defer cancel()
-	_, err := s.append(cleanup, Entry{Kind: EntryToolUnresolved, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, NeedsResolution: true}})
+	err := s.append(cleanup, Entry{Kind: EntryToolUnresolved, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, NeedsResolution: true}})
 	if err == nil {
 		return &UnknownOutcomeError{ExecutionID: inv.ExecutionID}
 	}
 	return err
 }
 func (s *Session) commitTool(ctx context.Context, kind EntryKind, inv Invocation, decision *ToolDecision, result *ToolResult, needs bool) error {
-	_, err := s.append(ctx, Entry{Kind: kind, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, Decision: decision, Result: result, NeedsResolution: needs}})
+	err := s.append(ctx, Entry{Kind: kind, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, Decision: decision, Result: result, NeedsResolution: needs}})
 	return err
 }
 func (s *Session) commitToolResult(ctx context.Context, inv Invocation, result ToolResult, needs bool) (ToolResult, error) {

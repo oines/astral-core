@@ -145,7 +145,7 @@ func (s *Session) enqueue(ctx context.Context, kind InputKind, input Input) (Inp
 	if err := s.admitInput(q); err != nil {
 		return InputReceipt{}, false, err
 	}
-	entries, err := s.appendLocked(ctx, Entry{Kind: EntryInputQueued, Input: &q})
+	entries, err := s.commitEntriesLocked(ctx, []Entry{{Kind: EntryInputQueued, Input: &q}}, nil)
 	if err != nil {
 		return InputReceipt{}, false, err
 	}
@@ -289,7 +289,7 @@ func (s *Session) ClearQueuedInput(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.appendLocked(ctx, Entry{Kind: EntryInputCleared, Input: &input})
+	err = s.appendLocked(ctx, Entry{Kind: EntryInputCleared, Input: &input})
 	return err
 }
 
@@ -371,7 +371,7 @@ func (s *Session) requeueLocked(ctx context.Context, previous, next []InputRecor
 	for _, input := range next {
 		drafts = append(drafts, Entry{Kind: EntryInputRequeued, Input: &input})
 	}
-	_, err := s.appendLocked(ctx, drafts...)
+	err := s.appendLocked(ctx, drafts...)
 	return err
 }
 
@@ -393,6 +393,6 @@ func (s *Session) clearInputs(ctx context.Context, kinds ...InputKind) error {
 	if !pending {
 		return ctx.Err()
 	}
-	_, err := s.appendLocked(ctx, Entry{Kind: EntryInputCleared, Clear: &InputClear{Kinds: kinds}})
+	err := s.appendLocked(ctx, Entry{Kind: EntryInputCleared, Clear: &InputClear{Kinds: kinds}})
 	return err
 }

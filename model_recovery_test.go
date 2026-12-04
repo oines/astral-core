@@ -18,10 +18,62 @@ func (m recoveryBoundaryModel) RecoverRequest(ctx context.Context, request Reque
 	return m.recoverRequest(ctx, request, cause)
 }
 
+type filterOnlyRecoveryModel struct {
+	ModelFunc
+	filterCalls int
+}
+
+func (m *filterOnlyRecoveryModel) CanRecoverRequest(error) bool {
+	m.filterCalls++
+	return true
+}
+
 func recoveryBoundaryModels(t *testing.T, run func(*testing.T, func(Model) Model)) {
 	t.Helper()
 	t.Run("direct", func(t *testing.T) { run(t, func(m Model) Model { return m }) })
 	t.Run("estimated", func(t *testing.T) { run(t, func(m Model) Model { return estimatedModel{Model: m} }) })
+}
+
+func TestCanRecoverModelRequestRequiresRecoverer(t *testing.T) {
+	recoveryBoundaryModels(t, func(t *testing.T, wrap func(Model) Model) {
+		model := &filterOnlyRecoveryModel{}
+		if CanRecoverModelRequest(wrap(model), errors.New("rejected replay")) || model.filterCalls != 0 {
+			t.Fatalf("a model without RecoverRequest advertised recovery, filter calls=%d", model.filterCalls)
+		}
+	})
+}
+
+func TestRecoverModelRequestDistinguishesRequiredAndOptionalEmptyJSON(t *testing.T) {
+	recoveryBoundaryModels(t, func(t *testing.T, wrap func(Model) Model) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*Message)
+			bad    bool
+		}{
+			{"unchanged null arguments", func(*Message) {}, false},
+			{"invalid empty arguments", func(m *Message) { m.Content[0].ToolCall.Arguments = json.RawMessage{} }, true},
+			{"unchanged optional JSON", func(m *Message) {
+				m.Metadata = json.RawMessage{}
+				m.Content[0].Data = json.RawMessage{}
+				m.Content[0].Metadata = json.RawMessage{}
+				m.Content[0].ToolCall.Metadata = json.RawMessage{}
+			}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := Request{Messages: []Message{{Role: RoleAssistant, Content: []Content{{
+					Type: "tool_call", ToolCall: &ToolCall{ID: "call", Name: "read"},
+				}}}}}
+				model := recoveryBoundaryModel{recoverRequest: func(_ context.Context, owned Request, _ error) (Request, bool, error) {
+					tc.mutate(&owned.Messages[0])
+					return owned, true, nil
+				}}
+				_, recovered, err := RecoverModelRequest(t.Context(), wrap(model), request, errors.New("rejected replay"))
+				if recovered || tc.bad && !errors.Is(err, ErrInvalid) || !tc.bad && err != nil {
+					t.Fatalf("recovered=%t, err=%v", recovered, err)
+				}
+			})
+		}
+	})
 }
 
 func TestRecoverModelRequestIsolatesDeclinedFailedAndPanickingHooks(t *testing.T) {

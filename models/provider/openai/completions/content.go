@@ -32,7 +32,7 @@ func (s *stream) appendContent(raw json.RawMessage) error {
 		if s.text < 0 {
 			s.text = s.add(astral.Content{Type: "text"})
 		}
-		s.parts[s.text].Text += text
+		s.appendText(s.text, text)
 		s.delta(s.text, "text_delta", text)
 		return nil
 	}
@@ -83,7 +83,7 @@ func (s *stream) appendNativeContent(raw json.RawMessage) error {
 	}
 	index := s.nativeIndex
 	s.nativeParts[index] = append(s.nativeParts[index], append(json.RawMessage(nil), raw...))
-	s.parts[index].Text += text
+	s.appendText(index, text)
 	if event != "" && text != "" {
 		s.delta(index, event, text)
 	}

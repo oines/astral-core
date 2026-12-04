@@ -94,7 +94,7 @@ func (s *catalogSnapshot) recommend(provider ProviderConfig, modelID string) Dis
 	mergeSources := func(ids []string) {
 		for i := len(ids) - 1; i >= 0; i-- {
 			pid := ids[i]
-			var matches []catalogEntry
+			var matches []*catalogEntry
 			for _, entry := range candidates {
 				if entry.Provider == pid {
 					matches = append(matches, entry)
@@ -126,30 +126,18 @@ func (s *catalogSnapshot) recommend(provider ProviderConfig, modelID string) Dis
 // Exact spelling wins. Only a missing exact slug permits a case-insensitive
 // lookup, so differently cased identities cannot fill or conflict with an exact
 // match. Fallback candidates still go through the same source/conflict rules.
-func (s *catalogSnapshot) candidates(slug string) []catalogEntry {
+func (s *catalogSnapshot) candidates(slug string) []*catalogEntry {
 	if entries := s.bySlug[slug]; len(entries) > 0 {
 		return entries
 	}
-	var entries []catalogEntry
-	for candidate, values := range s.bySlug {
-		if strings.EqualFold(candidate, slug) {
-			entries = append(entries, values...)
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Provider != entries[j].Provider {
-			return entries[i].Provider < entries[j].Provider
-		}
-		return entries[i].ID < entries[j].ID
-	})
-	return entries
+	return s.byFoldedSlug[foldCatalogSlug(slug)]
 }
 
 // Source identities follow the same exact-first rule as slug lookup. Multiple
 // case-insensitive matches remain peers; discovery resolves their fields by
 // agreement instead of allowing the last entry to overwrite the others.
-func catalogIdentityMatches(entries []catalogEntry, providerID string, modelIDs ...string) []catalogEntry {
-	var exact, folded []catalogEntry
+func catalogIdentityMatches(entries []*catalogEntry, providerID string, modelIDs ...string) []*catalogEntry {
+	var exact, folded []*catalogEntry
 	for _, entry := range entries {
 		if !strings.EqualFold(entry.Provider, providerID) {
 			continue
@@ -171,7 +159,7 @@ func catalogIdentityMatches(entries []catalogEntry, providerID string, modelIDs 
 	return folded
 }
 
-func (s *catalogSnapshot) discovery(modelID string, entries []catalogEntry) Discovery {
+func (s *catalogSnapshot) discovery(modelID string, entries []*catalogEntry) Discovery {
 	result := Discovery{ID: modelID, Name: modelID, Recommendations: map[string]json.RawMessage{}, RecommendationSources: map[string]RecommendationSource{}}
 	if len(entries) == 0 {
 		return result
@@ -183,7 +171,7 @@ func (s *catalogSnapshot) discovery(modelID string, entries []catalogEntry) Disc
 	sources := map[string]RecommendationSource{}
 	for _, entry := range entries {
 		source := modelsDevURL + "#" + entry.Provider + "/" + entry.ID
-		flat := flattenRecommendations(entry.Values)
+		flat := entry.Values.recommendations()
 		for field, value := range flat {
 			for old := range values {
 				if strings.HasPrefix(old, field+".") || strings.HasPrefix(field, old+".") {

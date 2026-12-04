@@ -69,7 +69,7 @@ func (s *Session) ResolveTool(ctx context.Context, executionID string, execution
 				if err != nil {
 					return err
 				}
-				_, err = s.appendLocked(ctx, entries...)
+				err = s.appendLocked(ctx, entries...)
 				return err
 			}
 			result = normalizeResult(result)
@@ -77,7 +77,7 @@ func (s *Session) ResolveTool(ctx context.Context, executionID string, execution
 			result = bounded
 			record.Result = &result
 			record.NeedsResolution = false
-			_, err := s.append(ctx, Entry{Kind: EntryToolResolution, RunID: record.Invocation.RunID, TurnID: record.Invocation.TurnID, Tool: &record})
+			err := s.append(ctx, Entry{Kind: EntryToolResolution, RunID: record.Invocation.RunID, TurnID: record.Invocation.TurnID, Tool: &record})
 			return errors.Join(budgetErr, err)
 		}
 	}
@@ -118,7 +118,7 @@ func (s *Session) recoverInterrupted(ctx context.Context) error {
 			inv := clone(state.started.Tool.Invocation)
 			if mayEndRun && state.completed == nil {
 				if state.unresolved == nil {
-					_, err := s.append(ctx, Entry{Kind: EntryToolUnresolved, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, NeedsResolution: true}})
+					err := s.append(ctx, Entry{Kind: EntryToolUnresolved, RunID: inv.RunID, TurnID: inv.TurnID, Tool: &ToolRecord{Invocation: inv, NeedsResolution: true}})
 					if err != nil {
 						return err
 					}

@@ -11,6 +11,33 @@ import (
 	"github.com/oines/astral-core/store/memory"
 )
 
+func TestPassiveInjectionPublishesMaintenanceBoundary(t *testing.T) {
+	eachStore(t, func(t *testing.T, store astral.Store) {
+		m := model(func(context.Context, int, astral.Request, func(astral.ModelEvent)) (astral.Reply, error) {
+			return answer("unexpected model call"), nil
+		})
+		s := newSession(t, newSessions(t, testConfig(m, store)), astral.SessionOptions{})
+		sub := s.Subscribe(32)
+		receipt, err := s.InjectContext(t.Context(), astral.Input{ID: "observation", Contexts: []astral.Message{astral.User("passive observation")}})
+		sub.Close()
+		if err != nil || receipt.State != astral.InputApplied {
+			t.Fatalf("passive injection did not apply: %+v, %v", receipt, err)
+		}
+		var boundary []astral.EventType
+		for event := range sub.C {
+			if event.Type == astral.EventMaintenanceStart || event.Type == astral.EventMaintenanceEnd {
+				boundary = append(boundary, event.Type)
+			}
+		}
+		if len(boundary) != 2 || boundary[0] != astral.EventMaintenanceStart || boundary[1] != astral.EventMaintenanceEnd {
+			t.Fatalf("passive injection published maintenance events %v", boundary)
+		}
+		if s.Snapshot().Maintenance || len(m.observed()) != 0 {
+			t.Fatal("passive injection left maintenance active or called the model")
+		}
+	})
+}
+
 func TestPassivePressureCompactsWithoutDriving(t *testing.T) {
 	eachStore(t, func(t *testing.T, store astral.Store) {
 		ctx := context.Background()

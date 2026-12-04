@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/oines/astral-core/internal/streamcheck"
 )
@@ -201,7 +202,7 @@ func stream(ctx context.Context, model Model, request Request, emit func(ModelEv
 	reply, err = model.Stream(ctx, cloneRequest(request), func(event ModelEvent) {
 		mu.Lock()
 		defer mu.Unlock()
-		owned, copyErr := copyJSON(event)
+		owned, copyErr := copyModelEvent(event)
 		if copyErr != nil {
 			check.Fail(copyErr)
 			return
@@ -234,6 +235,23 @@ func stream(ctx context.Context, model Model, request Request, emit func(ModelEv
 		}
 	}
 	return
+}
+
+func copyModelEvent(event ModelEvent) (ModelEvent, error) {
+	// Preserve encoding/json's normalization of malformed text at this
+	// boundary, along with validation of the raw JSON fields.
+	if !utf8.ValidString(event.Type) || !utf8.ValidString(event.Text) || !utf8.ValidString(event.ToolCallID) {
+		return copyJSON(event)
+	}
+	var err error
+	if event.Data, err = copyOptionalRequestJSON(event.Data); err != nil {
+		return ModelEvent{}, err
+	}
+	if event.Metadata, err = copyOptionalRequestJSON(event.Metadata); err != nil {
+		return ModelEvent{}, err
+	}
+	event.ContentIndex = copyPointerValue(event.ContentIndex)
+	return event, nil
 }
 
 func validateReply(reply Reply) error {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +23,49 @@ func config() models.Config {
 }
 func request() astral.Request {
 	return astral.Request{ModelID: "profile:1", ModelRevision: "1", MaxOutputTokens: 1000, Messages: []astral.Message{astral.User("hello")}}
+}
+
+func TestStreamReasoningSourceChangesAndPartialReply(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, delta := range []string{
+			`{"reasoning_details":[{"type":"reasoning.summary","summary":"A"}]}`,
+			`{"reasoning_details":[{"type":"reasoning.summary","summary":"B"}]}`,
+			`{"reasoning_details":[{"type":"reasoning.summary","text":"replaced"},{"type":"reasoning.encrypted","data":"secret"}]}`,
+			`{"reasoning":"replaced+"}`,
+			`{"reasoning_content":"","reasoning":"ignored"}`,
+			`{"reasoning_content":"final","content":"partial"}`,
+			`{"content":" text","refusal":"refused"}`,
+			`{"refusal":" more"}`,
+		} {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":%s}]}\n\n", delta)
+		}
+	}))
+	defer server.Close()
+	cfg := config()
+	cfg.BaseURL = server.URL
+	m, err := completions.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasoning []string
+	reply, err := m.Stream(t.Context(), request(), func(event astral.ModelEvent) {
+		if event.Type == "reasoning_delta" {
+			reasoning = append(reasoning, event.Text)
+		}
+	})
+	if !errors.Is(err, astral.ErrIncompleteResponse) || !slices.Equal(reasoning, []string{"A", "B", "+", "final"}) {
+		t.Fatalf("incomplete stream reasoning deltas = %q, err = %v", reasoning, err)
+	}
+	parts := reply.Message.Content
+	if len(parts) != 3 || parts[0].Text != "final" || parts[1].Text != "partial text" || parts[2].Text != "refused more" {
+		t.Fatalf("incomplete stream lost content: %+v", parts)
+	}
+	for _, want := range []string{`"reasoning":"replaced+ignored"`, `"reasoning_content":"final"`, `"summary":"AB"`, `"text":"replaced"`, `"data":"secret"`} {
+		if !strings.Contains(string(parts[0].Data), want) {
+			t.Fatalf("missing %s in %s", want, parts[0].Data)
+		}
+	}
 }
 
 func TestStructuredThinkingContentRoundTrip(t *testing.T) {
