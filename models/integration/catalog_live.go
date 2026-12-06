@@ -3,7 +3,9 @@ package integration
 import (
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 
 	models "github.com/oines/astral-core/models"
 )
@@ -17,6 +19,7 @@ func liveModelRecommendations(provider ProviderConfig, item json.RawMessage) (ma
 		return nil, err
 	}
 	r := map[string]json.RawMessage{}
+	opencode := strings.HasPrefix(provider.PresetID, "opencode")
 	paths := map[string][][]string{
 		"context_window":    {{"capabilities", "limits", "max_context_window_tokens"}, {"context_window"}, {"context_length"}, {"max_context_window"}},
 		"max_input_tokens":  {{"inputTokenLimit"}, {"capabilities", "limits", "max_prompt_tokens"}},
@@ -26,6 +29,11 @@ func liveModelRecommendations(provider ProviderConfig, item json.RawMessage) (ma
 		paths["context_window"] = append([][]string{{"limits", "max_context_window_tokens"}}, paths["context_window"]...)
 		paths["max_input_tokens"] = append([][]string{{"limits", "max_prompt_tokens"}}, paths["max_input_tokens"]...)
 		paths["max_output_tokens"] = append([][]string{{"limits", "max_output_tokens"}}, paths["max_output_tokens"]...)
+	}
+	if opencode {
+		paths["context_window"] = append([][]string{{"limit", "context"}}, paths["context_window"]...)
+		paths["max_input_tokens"] = append([][]string{{"limit", "input"}}, paths["max_input_tokens"]...)
+		paths["max_output_tokens"] = append([][]string{{"limit", "output"}}, paths["max_output_tokens"]...)
 	}
 	if provider.PresetID == "magpie" || provider.PresetID == "litellm" {
 		paths["max_input_tokens"] = append([][]string{{"max_input_tokens"}}, paths["max_input_tokens"]...)
@@ -43,15 +51,19 @@ func liveModelRecommendations(provider ProviderConfig, item json.RawMessage) (ma
 			}
 		}
 	}
-	if provider.Protocol == "google-generative-ai" {
+	if provider.Protocol == "google-generative-ai" && (!opencode || r["context_window"] == nil) {
 		input, hasInput := positiveInteger(r["max_input_tokens"])
 		output, hasOutput := positiveInteger(r["max_output_tokens"])
 		if hasInput && hasOutput {
 			r["context_window"] = raw(input + output)
 		}
 	}
+	toolPaths := [][]string{{"capabilities", "supports", "tool_calls"}, {"tool_call"}}
+	if opencode {
+		toolPaths = append([][]string{{"capabilities", "tools", "supported"}}, toolPaths...)
+	}
 	for name, alternatives := range map[string][][]string{
-		"tool_calling": {{"capabilities", "supports", "tool_calls"}, {"tool_call"}},
+		"tool_calling": toolPaths,
 		"images":       {{"capabilities", "supports", "vision"}},
 	} {
 		if value, present := firstJSONField(fields, alternatives...); present {
@@ -69,11 +81,16 @@ func liveModelRecommendations(provider ProviderConfig, item json.RawMessage) (ma
 	case "magpie":
 		modalitiesPaths = append([][]string{{"modalities", "input"}}, modalitiesPaths...)
 	}
+	if opencode {
+		modalitiesPaths = append([][]string{{"modalities", "input"}}, modalitiesPaths...)
+	}
 	if inputs, present := firstJSONField(fields, modalitiesPaths...); present {
 		if isNull(inputs) {
 			r["images"] = inputs
 		} else if modalities, ok := stringList(inputs); ok {
-			r["images"] = capabilityStatus(containsString(modalities, "image"))
+			r["images"] = capabilityStatus(slices.ContainsFunc(modalities, func(m string) bool {
+				return m == "image" || opencode && strings.HasPrefix(m, "image/")
+			}))
 		}
 	}
 	if provider.PresetID == "litellm" {
@@ -91,6 +108,16 @@ func liveModelRecommendations(provider ProviderConfig, item json.RawMessage) (ma
 		if value, present := firstJSONField(fields, []string{"pricing", from}); present {
 			if price, valid := perMillionTokenPrice(value); valid {
 				r[to] = price
+			}
+		}
+	}
+	if opencode {
+		for _, direction := range []string{"input", "output"} {
+			if value, present := firstJSONField(fields, []string{"cost", "text", direction, "price"}); present {
+				var price float64
+				if valueFromJSON(value, &price) && price >= 0 {
+					r[direction+"_price"] = value
+				}
 			}
 		}
 	}

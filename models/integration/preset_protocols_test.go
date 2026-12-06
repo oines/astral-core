@@ -57,3 +57,39 @@ func TestPresetProtocolBaseURLDoesNotGuessUserAddresses(t *testing.T) {
 		t.Fatalf("custom provider inherited a preset route: %s", got)
 	}
 }
+
+func TestOpenCodeProtocolBaseURLNormalizesPublishedRoutes(t *testing.T) {
+	for preset, root := range map[string]string{
+		"opencode":    "https://opencode.ai/inference",
+		"opencode-go": "https://opencode.ai/inference/go",
+	} {
+		for protocol, target := range map[string]string{
+			"openai-responses":     "/openai/v1",
+			"openai-completions":   "/openai/v1",
+			"anthropic-messages":   "/anthropic/v1",
+			"google-generative-ai": "/google/v1beta",
+		} {
+			for _, suffix := range []string{"", "/", "/v1", "/openai/v1", "/anthropic/v1", "/anthropic", "/google/v1beta", "/openai/v1/"} {
+				if got := ProtocolBaseURL(preset, protocol, root+suffix); got != root+target {
+					t.Errorf("%s %s %s: got %s, want %s", preset, protocol, suffix, got, root+target)
+				}
+			}
+		}
+	}
+}
+
+func TestOpenCodeProtocolBaseURLKeepsCustomProxyPrefix(t *testing.T) {
+	const proxy = "http://proxy.example.com/team"
+	for _, test := range []struct{ protocol, input, want string }{
+		{"openai-completions", proxy + "/", proxy + "/openai/v1"},
+		{"openai-responses", proxy + "/openai/v1/", proxy + "/openai/v1"},
+		{"anthropic-messages", proxy + "/anthropic/v1", proxy + "/anthropic/v1"},
+		{"google-generative-ai", proxy + "/google/v1beta/", proxy + "/google/v1beta"},
+		{"google-generative-ai", proxy + "/openai/v1", proxy + "/openai/v1/google/v1beta"},
+		{"openai-responses", "https://opencode.ai/proxy/v1/", "https://opencode.ai/proxy/v1/"},
+	} {
+		if got := ProtocolBaseURL("opencode-go", test.protocol, test.input); got != test.want {
+			t.Errorf("%s %s: got %s, want %s", test.protocol, test.input, got, test.want)
+		}
+	}
+}

@@ -55,6 +55,12 @@ func (c *Client) Estimate(req astral.Request) (int, error) {
 				if part.ToolCall != nil {
 					n = 4 + textTokens(part.ToolCall.Name) + jsonTokens(part.ToolCall.Arguments)
 				}
+			case "text", "reasoning", "refusal":
+				if part.Text != "" {
+					n = textTokens(part.Text)
+				} else {
+					n = jsonTokens(part.Data)
+				}
 			default:
 				n = textTokens(part.Text) + jsonTokens(part.Data)
 			}

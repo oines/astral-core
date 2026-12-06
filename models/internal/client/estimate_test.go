@@ -62,3 +62,41 @@ func TestContentEstimateUsesSameIncrementForTailAndFullRequest(t *testing.T) {
 		t.Fatalf("inconsistent full/tail estimates: %d vs %d", after-before, tailCount-empty)
 	}
 }
+
+func TestContentEstimateCountsNativeReplayOnce(t *testing.T) {
+	c := &Client{}
+	estimate := func(part core.Content) int {
+		t.Helper()
+		tokens, err := c.Estimate(core.Request{Messages: []core.Message{{Role: core.RoleAssistant, Content: []core.Content{part}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tokens
+	}
+	for _, test := range []struct{ name, kind, wire string }{
+		{"Responses text", "text", `{"type":"message","content":[{"type":"output_text","text":"visible content"}]}`},
+		{"Responses reasoning", "reasoning", `{"type":"reasoning","summary":[{"type":"summary_text","text":"visible content"}]}`},
+		{"Anthropic text", "text", `{"type":"text","text":"visible content"}`},
+		{"Anthropic reasoning", "reasoning", `{"type":"thinking","thinking":"visible content","signature":"opaque"}`},
+		{"Google text", "text", `{"text":"visible content"}`},
+		{"Google reasoning", "reasoning", `{"text":"visible content","thought":true,"thoughtSignature":"opaque"}`},
+		{"Refusal", "refusal", `{"type":"refusal","refusal":"visible content"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			part := core.Content{Type: test.kind, Text: "visible content"}
+			want := estimate(part)
+			part.Data = json.RawMessage(test.wire)
+			if got := estimate(part); got != want {
+				t.Fatalf("native replay estimated %d tokens, text projection estimated %d", got, want)
+			}
+		})
+	}
+	opaque := core.Content{Type: "reasoning", Data: json.RawMessage(`{"type":"reasoning","encrypted_content":"opaque"}`)}
+	if got, want := estimate(opaque), estimate(core.Content{Type: "reasoning"})+jsonTokens(opaque.Data); got != want {
+		t.Fatalf("opaque reasoning estimated %d tokens, want %d", got, want)
+	}
+	provider := core.Content{Type: "provider", Text: "visible content", Data: json.RawMessage(`{"type":"native_state","id":"1"}`)}
+	if got, want := estimate(provider), estimate(core.Content{Type: "provider"})+textTokens(provider.Text)+jsonTokens(provider.Data); got != want {
+		t.Fatalf("provider part estimated %d tokens, want %d", got, want)
+	}
+}
