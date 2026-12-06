@@ -141,16 +141,6 @@ func Route(provider ProviderConfig, model ModelConfig) (protocol, dialect, baseU
 	default:
 		return "", "", "", invalid("unsupported model protocol")
 	}
-	if strings.HasPrefix(provider.PresetID, "opencode") {
-		switch protocol {
-		case "anthropic-messages":
-			baseURL += "/anthropic/v1"
-		case "google-generative-ai":
-			baseURL += "/google/v1beta"
-		default:
-			baseURL += "/openai/v1"
-		}
-	}
 	return protocol, dialect, ProtocolBaseURL(provider.PresetID, protocol, baseURL), nil
 }
 

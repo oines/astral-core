@@ -1,12 +1,16 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	core "github.com/oines/astral-core"
-	"github.com/oines/astral-core/models"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+
+	core "github.com/oines/astral-core"
+	"github.com/oines/astral-core/models"
 )
 
 func TestResolveKeepsProviderWireContractIndependentOfModelID(t *testing.T) {
@@ -76,6 +80,29 @@ func TestModelRoutesAndSessionHeaders(t *testing.T) {
 	}
 	if SessionHeaders("opencode-go", "s1")["X-Opencode-Session"] != "s1" || SessionHeaders("github-copilot", "s2")["X-Interaction-Id"] != "s2" || SessionHeaders("openai", "s3") != nil || SessionHeaders("codex", "s4")["session_id"] != "s4" || SessionHeaders("codex", "") != nil {
 		t.Fatal("session metadata escaped provider")
+	}
+}
+
+func TestOpenCodeCatalogRouteUsesOneVersionSuffix(t *testing.T) {
+	const path = "/inference/go/v1/models"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			t.Errorf("catalog requested %s, want %s", r.URL.Path, path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"legacy-model"}]}`))
+	}))
+	defer server.Close()
+	catalog := &Catalog{HTTPClient: server.Client()}
+	for _, protocol := range []string{"openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"} {
+		for _, suffix := range []string{"", "/", "/v1", "/openai/v1", "/anthropic/v1", "/google/v1beta/"} {
+			provider := ProviderConfig{PresetID: "opencode-go", Protocol: protocol, Dialect: "compatible", BaseURL: server.URL + "/inference/go" + suffix}
+			items, err := catalog.List(context.Background(), provider, "", nil)
+			if err != nil || len(items) != 1 || items[0].ID != "legacy-model" {
+				t.Fatalf("%s %s: got %v, %v", protocol, suffix, items, err)
+			}
+		}
 	}
 }
 

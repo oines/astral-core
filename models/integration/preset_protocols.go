@@ -37,8 +37,8 @@ func presetSupportedProtocols(presetID string) []string {
 	return nil
 }
 
-// presetProtocolBaseURL translates only published service addresses. A custom
-// reverse proxy, unexpected path, or user-owned host is left exactly as entered.
+// ProtocolBaseURL translates published service addresses and applies the
+// documented path layout of gateways.
 // SDK adapters append /responses, /chat/completions, or /messages themselves.
 func ProtocolBaseURL(presetID, protocol, baseURL string) string {
 	u, err := url.Parse(baseURL)
@@ -56,7 +56,14 @@ func ProtocolBaseURL(presetID, protocol, baseURL string) string {
 			return u.String()
 		}
 	}
-	if err != nil || u.Scheme != "https" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+	if err != nil || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return baseURL
+	}
+	switch presetID {
+	case "opencode", "opencode-go":
+		return opencodeProtocolBaseURL(u, presetID, protocol, baseURL)
+	}
+	if u.Scheme != "https" {
 		return baseURL
 	}
 	path := strings.TrimSuffix(u.Path, "/")
@@ -110,6 +117,52 @@ func ProtocolBaseURL(presetID, protocol, baseURL string) string {
 		}
 	}
 	return baseURL
+}
+
+var opencodeAPIs = [...]struct{ name, protocol, dialect, suffix string }{
+	{"responses", "openai-responses", "openai", "/openai/v1"},
+	{"messages", "anthropic-messages", "anthropic", "/anthropic/v1"},
+	{"chat-completions", "openai-completions", "compatible", "/openai/v1"},
+	{"generate-content", "google-generative-ai", "google", "/google/v1beta"},
+}
+
+func opencodeProtocolBaseURL(u *url.URL, presetID, protocol, baseURL string) string {
+	if u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return baseURL
+	}
+	path := strings.TrimRight(u.Path, "/")
+	for _, api := range opencodeAPIs {
+		if api.protocol != protocol {
+			continue
+		}
+		if u.Host != "opencode.ai" {
+			baseURL = strings.TrimRight(baseURL, "/")
+			if strings.HasSuffix(path, api.suffix) {
+				return baseURL
+			}
+			return baseURL + api.suffix
+		}
+		root := "/inference"
+		if presetID == "opencode-go" {
+			root += "/go"
+		}
+		if opencodeEndpointRoot(path) == root || path == root+"/anthropic" {
+			u.Path, u.RawPath = root+api.suffix, ""
+			return u.String()
+		}
+		break
+	}
+	return baseURL
+}
+
+func opencodeEndpointRoot(endpoint string) string {
+	endpoint = strings.TrimRight(endpoint, "/")
+	for _, api := range opencodeAPIs {
+		if root, ok := strings.CutSuffix(endpoint, api.suffix); ok {
+			return root
+		}
+	}
+	return strings.TrimSuffix(endpoint, "/v1")
 }
 
 func protocolBaseWithoutVersion(path string) string {

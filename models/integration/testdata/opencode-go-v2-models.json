@@ -1,0 +1,372 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "effort": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.15
+          },
+          "output": {
+            "price": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": "grok-4.7",
+      "name": "Grok 4.7",
+      "type": "chat",
+      "recommended_api": "responses",
+      "api": {
+        "responses": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 500000,
+        "output": 500000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "effort": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 2
+          },
+          "output": {
+            "price": 6
+          }
+        }
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 1048576,
+        "output": 1048576
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp",
+          "image/bmp",
+          "image/heic",
+          "image/heif",
+          "video/mp4",
+          "video/mpeg",
+          "video/mov",
+          "video/avi",
+          "video/x-flv",
+          "video/mpg",
+          "video/webm",
+          "video/wmv",
+          "video/3gpp"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "default": {
+            "type": "effort",
+            "value": "max"
+          },
+          "effort": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 2
+          },
+          "output": {
+            "price": 10
+          }
+        }
+      }
+    },
+    {
+      "id": "gemini-4-argon",
+      "name": "Gemini 4 Argon",
+      "type": "chat",
+      "recommended_api": "interactions",
+      "api": {
+        "generate-content": {
+          "base_url": "https://opencode.ai/inference/go/google/v1beta"
+        },
+        "interactions": {
+          "base_url": "https://opencode.ai/inference/go/google/v1beta"
+        }
+      },
+      "limit": {
+        "context": 1048576,
+        "output": 65536
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/png",
+          "image/jpeg",
+          "image/webp",
+          "image/heic",
+          "image/heif",
+          "video/mp4",
+          "video/mpeg",
+          "video/mov",
+          "video/avi",
+          "video/x-flv",
+          "video/mpg",
+          "video/webm",
+          "video/wmv",
+          "video/3gpp",
+          "audio/wav",
+          "audio/mp3",
+          "audio/aiff",
+          "audio/aac",
+          "audio/ogg",
+          "audio/flac",
+          "audio/mpeg",
+          "audio/m4a",
+          "audio/l16",
+          "audio/opus",
+          "audio/alaw",
+          "audio/mulaw",
+          "audio/webm",
+          "application/pdf"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "effort": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 4
+          },
+          "output": {
+            "price": 20
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-max",
+      "name": "Qwen4 Max",
+      "type": "chat",
+      "recommended_api": "messages",
+      "api": {
+        "messages": {
+          "base_url": "https://opencode.ai/inference/go/anthropic/v1"
+        }
+      },
+      "limit": {
+        "context": 1000000,
+        "output": 262144
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/bmp",
+          "image/jpeg",
+          "image/png",
+          "image/tiff",
+          "image/webp",
+          "image/heic",
+          "video/mp4",
+          "video/x-msvideo",
+          "video/x-matroska",
+          "video/quicktime",
+          "video/x-flv",
+          "video/x-ms-wmv"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "toggle": true,
+          "effort": [
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "budget": {
+            "max": 262144
+          }
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 1.5
+          },
+          "output": {
+            "price": 4.5
+          }
+        }
+      }
+    },
+    {
+      "id": "jev-1.14",
+      "name": "Jev 1.14",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "api": {
+        "systemone": {
+          "base_url": "https://opencode.ai/inference/go/systemone/v1"
+        }
+      },
+      "limit": {
+        "context": 64000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/png",
+          "image/jpeg"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": false
+        },
+        "tools": {
+          "supported": false
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.042
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "text-embedding-3-small",
+      "name": "text-embedding-3-small",
+      "type": "embedding",
+      "recommended_api": "embeddings",
+      "api": {
+        "embeddings": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 8192,
+        "output": 0
+      },
+      "modalities": {
+        "input": [
+          "text"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": false
+        },
+        "tools": {
+          "supported": false
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.02
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      }
+    }
+  ]
+}

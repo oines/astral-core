@@ -1,0 +1,241 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "big-pickle",
+      "name": "Big Pickle",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 200000,
+        "input": 160000,
+        "output": 32000
+      },
+      "modalities": {
+        "input": [
+          "text"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "name": "Claude Haiku 4.5",
+      "type": "chat",
+      "recommended_api": "messages",
+      "api": {
+        "messages": {
+          "base_url": "https://opencode.ai/inference/anthropic/v1"
+        }
+      },
+      "limit": {
+        "context": 200000,
+        "output": 64000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp",
+          "application/pdf"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "budget": {
+            "min": 1024
+          }
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 1
+          },
+          "output": {
+            "price": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "gemini-4-argon",
+      "name": "Gemini 4 Argon",
+      "type": "chat",
+      "recommended_api": "interactions",
+      "api": {
+        "generate-content": {
+          "base_url": "https://opencode.ai/inference/google/v1beta"
+        },
+        "interactions": {
+          "base_url": "https://opencode.ai/inference/google/v1beta"
+        }
+      },
+      "limit": {
+        "context": 1048576,
+        "output": 65536
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/png",
+          "image/jpeg",
+          "image/webp",
+          "image/heic",
+          "image/heif",
+          "video/mp4",
+          "video/mpeg",
+          "video/mov",
+          "video/avi",
+          "video/x-flv",
+          "video/mpg",
+          "video/webm",
+          "video/wmv",
+          "video/3gpp",
+          "audio/wav",
+          "audio/mp3",
+          "audio/aiff",
+          "audio/aac",
+          "audio/ogg",
+          "audio/flac",
+          "audio/mpeg",
+          "audio/m4a",
+          "audio/l16",
+          "audio/opus",
+          "audio/alaw",
+          "audio/mulaw",
+          "audio/webm",
+          "application/pdf"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": true,
+          "effort": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "tools": {
+          "supported": true
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 4
+          },
+          "output": {
+            "price": 20
+          }
+        }
+      }
+    },
+    {
+      "id": "text-embedding-3-small",
+      "name": "text-embedding-3-small",
+      "type": "embedding",
+      "recommended_api": "embeddings",
+      "api": {
+        "embeddings": {
+          "base_url": "https://opencode.ai/inference/openai/v1"
+        }
+      },
+      "limit": {
+        "context": 8192,
+        "output": 0
+      },
+      "modalities": {
+        "input": [
+          "text"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": false
+        },
+        "tools": {
+          "supported": false
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.02
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "jev-1.14",
+      "name": "Jev 1.14",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "api": {
+        "systemone": {
+          "base_url": "https://opencode.ai/inference/systemone/v1"
+        }
+      },
+      "limit": {
+        "context": 64000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/png",
+          "image/jpeg"
+        ]
+      },
+      "capabilities": {
+        "reasoning": {
+          "supported": false
+        },
+        "tools": {
+          "supported": false
+        }
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.042
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      }
+    }
+  ]
+}

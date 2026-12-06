@@ -47,11 +47,13 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 	}
 	result := []Discovery{}
 	seen := map[string]bool{}
+	opencode := strings.HasPrefix(provider.PresetID, "opencode")
+	googleCatalog := provider.Protocol == "google-generative-ai" && !opencode
 	cursor := ""
 	for page := 0; page < 20; page++ {
 		catalogURL := strings.TrimRight(provider.BaseURL, "/") + "/models"
-		if strings.HasPrefix(provider.PresetID, "opencode") {
-			catalogURL = strings.TrimRight(provider.BaseURL, "/") + "/v1/models"
+		if opencode {
+			catalogURL = opencodeEndpointRoot(provider.BaseURL) + "/v1/models"
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, catalogURL, nil)
 		if err != nil {
@@ -60,7 +62,7 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 		if cursor != "" {
 			query := req.URL.Query()
 			field := "after"
-			if provider.Protocol == "google-generative-ai" {
+			if googleCatalog {
 				field = "pageToken"
 			}
 			if provider.Protocol == "anthropic-messages" {
@@ -135,11 +137,29 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 			if err = json.Unmarshal(item, &v); err != nil {
 				return nil, err
 			}
+			var protocol, dialect string
+			if opencode {
+				var routes struct {
+					Type           string                     `json:"type"`
+					RecommendedAPI string                     `json:"recommended_api"`
+					API            map[string]json.RawMessage `json:"api"`
+				}
+				if err = json.Unmarshal(item, &routes); err != nil {
+					return nil, err
+				}
+				if routes.Type != "" && routes.Type != "chat" {
+					continue
+				}
+				protocol, dialect = opencodeModelProtocol(routes.RecommendedAPI, routes.API)
+				if protocol == "" && len(routes.API) > 0 {
+					continue
+				}
+			}
 			if v.ID == "" && v.Slug != "" {
 				v.ID = v.Slug
 				v.Name = v.DisplayNameSnake
 			}
-			if provider.Protocol == "google-generative-ai" {
+			if googleCatalog {
 				v.ID = strings.TrimPrefix(v.Name, "models/")
 				v.Name = v.DisplayName
 			}
@@ -154,7 +174,7 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 					v.Name = v.DisplayNameSnake
 				}
 			}
-			if provider.Protocol == "google-generative-ai" {
+			if googleCatalog {
 				if !slices.Contains(v.Methods, "generateContent") {
 					continue
 				}
@@ -167,7 +187,9 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 				v.Name = v.ID
 			}
 			discovery := Discovery{ID: v.ID, Name: v.Name, Source: catalogURL}
-			if isSelfHostedGateway(provider.PresetID) {
+			if protocol != "" {
+				discovery.Protocol, discovery.Dialect = protocol, dialect
+			} else if isSelfHostedGateway(provider.PresetID) {
 				// These gateways translate client protocols. Native endpoint
 				// metadata describes upstream routing, not a restriction on
 				// the API the user selected for this connection.
@@ -211,4 +233,18 @@ func (c *Catalog) List(ctx context.Context, provider ProviderConfig, key string,
 		cursor = envelope.LastID
 	}
 	return nil, invalid("provider model catalog exceeded 20 pages")
+}
+
+func opencodeModelProtocol(recommended string, available map[string]json.RawMessage) (protocol, dialect string) {
+	for _, api := range opencodeAPIs {
+		if recommended == api.name {
+			return api.protocol, api.dialect
+		}
+	}
+	for _, api := range opencodeAPIs {
+		if _, present := available[api.name]; present {
+			return api.protocol, api.dialect
+		}
+	}
+	return "", ""
 }

@@ -43,6 +43,7 @@ func ParseReasoningMetadata(source string, raw json.RawMessage) (map[string]json
 		if json.Unmarshal(data, &info) != nil || info == nil {
 			return nil, reasoningError("metadata.reasoning", "expected a boolean, object or null")
 		}
+		normalizeReasoningMetadata(info)
 		for _, key := range []string{"supported", "toggle", "disable", "default_on", "default_effort", "efforts", "budget", "dynamic_budget", "min_budget", "max_budget", "on_effort", "off_effort"} {
 			value, present := info[key]
 			if !present {
@@ -82,6 +83,38 @@ func ParseReasoningMetadata(source string, raw json.RawMessage) (map[string]json
 		}
 	}
 	return out, nil
+}
+
+func normalizeReasoningMetadata(info map[string]json.RawMessage) {
+	var budget map[string]json.RawMessage
+	if json.Unmarshal(info["budget"], &budget) == nil && budget != nil {
+		info["budget"] = json.RawMessage("true")
+		for _, bound := range []string{"min", "max"} {
+			key := bound + "_budget"
+			if _, explicit := info[key]; explicit {
+				continue
+			}
+			var value *int
+			if json.Unmarshal(budget[bound], &value) == nil && value != nil && *value >= 0 {
+				info[key] = budget[bound]
+			}
+		}
+	}
+	if _, explicit := info["efforts"]; !explicit {
+		var efforts []string
+		if json.Unmarshal(info["effort"], &efforts) == nil && efforts != nil {
+			info["efforts"] = info["effort"]
+		}
+	}
+	if _, explicit := info["default_effort"]; !explicit {
+		var choice struct {
+			Type  string
+			Value string
+		}
+		if json.Unmarshal(info["default"], &choice) == nil && choice.Type == "effort" && choice.Value != "" {
+			info["default_effort"], _ = json.Marshal(choice.Value)
+		}
+	}
 }
 
 func parseReasoningMetadata(source string, raw json.RawMessage) (map[string]json.RawMessage, error) {
