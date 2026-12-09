@@ -146,14 +146,26 @@ func diffPreparedContent(path []string, before, after []Content) ([]RequestChang
 		return []RequestChange{{Path: path, Op: "remove"}}, nil
 	}
 	if len(before) != len(after) {
-		// Retain unchanged parts between several changed spans too, such as
-		// two collapsed image groups with a large text/opaque part between them.
-		oldStart, newStart := 0, 0
-		replaceSpan := func(oldEnd, newEnd int) error {
-			for i := oldEnd - oldStart - 1; i >= 0; i-- {
-				changes = append(changes, RequestChange{Path: jsonPath(path, strconv.Itoa(newStart+i)), Op: "remove"})
+		// Retain unchanged prefix and suffix parts of any size first, then
+		// match ordered large anchors between remaining changed spans. Any
+		// sub-span without matched large anchors also preserves ordered small
+		// unchanged parts so stripped reasoning never rewrites untouched calls.
+		prefix, suffix := 0, 0
+		limit := min(len(before), len(after))
+		for prefix < limit && sameRequestContentAnchor(before[prefix], after[prefix]) {
+			prefix++
+		}
+		for suffix < limit-prefix && sameRequestContentAnchor(before[len(before)-1-suffix], after[len(after)-1-suffix]) {
+			suffix++
+		}
+		beforeEnd := len(before) - suffix
+		afterEnd := len(after) - suffix
+		oldStart, newStart := prefix, prefix
+		emitRawSpan := func(fromOld, toOld, fromNew, toNew int) error {
+			for i := toOld - fromOld - 1; i >= 0; i-- {
+				changes = append(changes, RequestChange{Path: jsonPath(path, strconv.Itoa(fromNew+i)), Op: "remove"})
 			}
-			for i := newStart; i < newEnd; i++ {
+			for i := fromNew; i < toNew; i++ {
 				raw, err := json.Marshal(after[i])
 				if err != nil {
 					return err
@@ -162,23 +174,45 @@ func diffPreparedContent(path []string, before, after []Content) ([]RequestChang
 			}
 			return nil
 		}
-		for i, part := range after {
+		replaceSpan := func(oldEnd, newEnd int) error {
+			if oldEnd > oldStart && newEnd > newStart && (oldEnd-oldStart)*(newEnd-newStart) <= 1024 {
+				subOld, subNew := oldStart, newStart
+				for i := newStart; i < newEnd; i++ {
+					part := after[i]
+					at := subOld
+					for at < oldEnd && !sameRequestContentAnchor(before[at], part) {
+						at++
+					}
+					if at == oldEnd {
+						continue
+					}
+					if err := emitRawSpan(subOld, at, subNew, i); err != nil {
+						return err
+					}
+					subOld, subNew = at+1, i+1
+				}
+				return emitRawSpan(subOld, oldEnd, subNew, newEnd)
+			}
+			return emitRawSpan(oldStart, oldEnd, newStart, newEnd)
+		}
+		for i := prefix; i < afterEnd; i++ {
+			part := after[i]
 			if !largeRequestContent(part) {
 				continue
 			}
 			at := oldStart
-			for at < len(before) && !sameRequestContentAnchor(before[at], part) {
+			for at < beforeEnd && !sameRequestContentAnchor(before[at], part) {
 				at++
 			}
-			if at == len(before) {
-				break
+			if at == beforeEnd {
+				continue
 			}
 			if err := replaceSpan(at, i); err != nil {
 				return nil, err
 			}
 			oldStart, newStart = at+1, i+1
 		}
-		err := replaceSpan(len(before), len(after))
+		err := replaceSpan(beforeEnd, afterEnd)
 		return changes, err
 	}
 	for i, part := range after {

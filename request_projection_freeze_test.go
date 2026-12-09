@@ -353,3 +353,54 @@ func TestProjectionFreezeRandomSmallRequestsRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectionFreezeStrippedReasoningDoesNotRewriteSmallToolCallsOrText(t *testing.T) {
+	reasoning := Content{Type: "reasoning", Data: json.RawMessage(`{"encrypted":"foreign-reasoning"}`)}
+	reasoning2 := Content{Type: "reasoning", Data: json.RawMessage(`{"encrypted":"foreign-reasoning-2"}`)}
+	call1 := Content{Type: "tool_call", ToolCall: &ToolCall{ID: "call-1", Name: "exec_command", Arguments: json.RawMessage(`{"cmd":"git status --short && ls -la /root/deploy"}`)}}
+	call2 := Content{Type: "tool_call", ToolCall: &ToolCall{ID: "call-2", Name: "read_file", Arguments: json.RawMessage(`{"path":"/root/deploy/config.yaml"}`)}}
+	midText := Content{Type: "text", Text: "Checking the deployment configuration before updating."}
+	before := Request{ModelID: "model-b", Messages: []Message{
+		User("inspect deployment"),
+		{Role: RoleAssistant, FinishReason: FinishToolCalls, Content: []Content{reasoning, call1}},
+		{Role: RoleAssistant, FinishReason: FinishToolCalls, Content: []Content{reasoning, midText, reasoning2, call2}},
+		{Role: RoleAssistant, FinishReason: FinishStop, Content: []Content{midText, reasoning}},
+	}}
+	actual := projectionFreezeCopy(before)
+	actual.Messages[1].Content = []Content{call1}
+	actual.Messages[2].Content = []Content{midText, call2}
+	actual.Messages[3].Content = []Content{midText}
+
+	input := projectionFreezeRoundTrip(t, before, actual)
+	projectionFreezeSelection(t, input, []int{0, 1, 2, 3})
+	for _, change := range input.Changes {
+		if change.Op != "remove" {
+			t.Fatalf("stripping reasoning rewrote untouched content: %+v", change)
+		}
+	}
+	if len(input.Changes) != 4 {
+		t.Fatalf("expected exactly 4 remove operations, got %d: %+v", len(input.Changes), input.Changes)
+	}
+	raw, _ := json.Marshal(input)
+	for _, needle := range []string{"git status --short", "config.yaml", "Checking the deployment"} {
+		if strings.Contains(string(raw), needle) {
+			t.Fatalf("untouched content %q was copied into frozen changes: %s", needle, raw)
+		}
+	}
+}
+
+func TestProjectionFreezeNewLargePartDoesNotSkipLaterLargeAnchor(t *testing.T) {
+	kept := projectionFreezeImage("S0VQ")
+	added := projectionFreezeImage("QURE")
+	before := Request{ModelID: "model", Messages: []Message{
+		{Role: RoleUser, Content: []Content{{Type: "text", Text: "drop"}, kept}},
+	}}
+	actual := Request{ModelID: "model", Messages: []Message{
+		{Role: RoleUser, Content: []Content{added, {Type: "text", Text: "mid"}, kept}},
+	}}
+	input := projectionFreezeRoundTrip(t, before, actual)
+	raw, _ := json.Marshal(input)
+	if bytes.Contains(raw, kept.Data[64:192]) {
+		t.Fatal("retained large anchor after a newly inserted large part was copied into changes")
+	}
+}
