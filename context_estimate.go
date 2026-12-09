@@ -125,6 +125,38 @@ func hasReportedContextUsage(view Context, spec ModelSpec) bool {
 	return true
 }
 
+// remapContextUsageAnchor aligns an existing usage anchor after projectRequest
+// modifies or omits messages (for example stripping incompatible native data
+// from another model or replacing unsupported images). reportedContextTokens
+// still verifies the exact model spec and projected prefix digest afterward.
+func remapContextUsageAnchor(anchor *contextUsageAnchor, before, after []Message, selection []int) *contextUsageAnchor {
+	if anchor == nil || anchor.index < 0 || anchor.index >= len(before) {
+		return nil
+	}
+	mapped := -1
+	if len(before) == len(after) && anchor.index < len(selection) && selection[anchor.index] == anchor.index {
+		mapped = anchor.index
+	} else {
+		for i := len(selection) - 1; i >= 0; i-- {
+			if selection[i] == anchor.index {
+				mapped = i
+				break
+			}
+		}
+		if mapped < 0 {
+			if at := len(after) - (len(before) - anchor.index); at >= 0 && at < len(after) && sameRequestMessage(before[anchor.index], after[at]) {
+				mapped = at
+			}
+		}
+	}
+	if mapped < 0 || mapped >= len(after) {
+		return nil
+	}
+	remapped := *anchor
+	remapped.index = mapped
+	return &remapped
+}
+
 // estimateContext uses only the bounded active projection. Provenance survives
 // reopen/fork on its assistant entry; no scan through archived attempts is needed.
 func (s *Session) estimateContext(ctx context.Context, model Model, view Context) (int, error) {

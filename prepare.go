@@ -303,7 +303,7 @@ func (s *Session) measureContext(ctx context.Context, model Model, view Context)
 			}
 		}
 		view.Sources = sources
-		view.anchor = nil
+		view.anchor = remapContextUsageAnchor(view.anchor, view.Request.Messages, request.Messages, selection)
 	}
 	view.Request = request
 	if err = validatePreparedProtocol(request.Messages); err != nil {
