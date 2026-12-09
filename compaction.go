@@ -111,7 +111,7 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 	source.anchor = nil
 	if normalModel.Spec() == summaryModel.Spec() {
 		source.anchor = contextUsageAnchorFor(path, selectedSources)
-		if source.anchor != nil {
+		if source.anchor != nil && source.anchor.generation.Model == normalModel.Spec() {
 			source.Request.ModelID, source.Request.ModelRevision = normalModel.Spec().ID, normalModel.Spec().Revision
 			source.Request.MaxOutputTokens = outputReservation(s.config.Budget.OutputTokens, normalModel.Spec())
 			source.Request.Options = resolvedOptions(normalModel)
@@ -120,8 +120,11 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 				return CompactionRecord{}, err
 			}
 			if !sameRequestMessages(source.Request.Messages, selected) {
-				source.anchor = nil
+				selection := selectRequestMessages(selected, source.Request.Messages)
+				source.anchor = remapContextUsageAnchor(source.anchor, selected, source.Request.Messages, selection)
 			}
+		} else {
+			source.anchor = nil
 		}
 	}
 	if hasReportedContextUsage(source, normalModel.Spec()) {

@@ -294,3 +294,107 @@ func TestUnanchoredContextInspectionDoesNotCreateFacts(t *testing.T) {
 		t.Fatalf("unanchored inspection added request measurement: facts=%v err=%v", got.facts, err)
 	}
 }
+
+func TestFitContextReusesUsageFactsAfterMessageProjection(t *testing.T) {
+	const reservation, window = 12800, 1000000
+	foreign := Message{
+		Role: RoleAssistant,
+		Content: []Content{
+			{Type: "reasoning", Text: "foreign thought", Data: json.RawMessage(`{"id":"rs_foreign"}`), Metadata: json.RawMessage(`{"astral_models":{"protocol":"openai-responses","scope":"other","model":"other","field":"responses.item"}}`)},
+			{Type: "text", Text: "foreign reply", Data: json.RawMessage(`{"id":"msg_foreign"}`), Metadata: json.RawMessage(`{"astral_models":{"protocol":"openai-responses","scope":"other","model":"other","field":"responses.item"}}`)},
+		},
+	}
+	foreignReasoningOnly := Message{
+		Role: RoleAssistant,
+		Content: []Content{
+			{Type: "reasoning", Text: "private only", Data: json.RawMessage(`{"id":"rs_only"}`), Metadata: json.RawMessage(`{"astral_models":{"protocol":"openai-responses","scope":"other","model":"other","field":"responses.item"}}`)},
+		},
+	}
+	reply := Message{Role: RoleAssistant, Content: Text("current model reply")}
+	cases := []struct {
+		name      string
+		raw       []Message
+		projected []Message
+		anchorIdx int
+		wantIdx   int
+	}{
+		{
+			name:      "in-place-strip",
+			raw:       []Message{User("q1"), foreign, User("q2"), reply},
+			projected: []Message{User("q1"), {Role: RoleAssistant, Content: Text("foreign reply")}, User("q2"), reply},
+			anchorIdx: 3,
+			wantIdx:   3,
+		},
+		{
+			name:      "omitted-empty-message",
+			raw:       []Message{User("q1"), foreignReasoningOnly, User("q2"), reply},
+			projected: []Message{User("q1"), User("q2"), reply},
+			anchorIdx: 3,
+			wantIdx:   2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := ModelSpec{ID: "model", Revision: "revision", ContextWindow: window, MaxOutputTokens: reservation}
+			projectedReq := Request{ModelID: spec.ID, ModelRevision: spec.Revision, SystemPrompt: "instructions", Messages: tc.projected}
+			model := estimatedModel{
+				Model: projectionBoundaryModel{
+					ModelFunc: ModelFunc{Specification: spec},
+					project: func(r Request) (Request, error) {
+						r.Messages = append([]Message(nil), tc.projected...)
+						return r, nil
+					},
+				},
+				estimate: func(context.Context, Model, Request) (int, error) {
+					t.Fatal("projected anchored prefix should not fall back to full estimation")
+					return 0, nil
+				},
+			}
+			view := Context{
+				ConfigurationID: "configuration",
+				Request:         Request{ModelID: spec.ID, ModelRevision: spec.Revision, SystemPrompt: "instructions", Messages: tc.raw},
+				Sources:         []string{"e0", "e1", "e2", "e3"},
+				anchor: &contextUsageAnchor{
+					index: tc.anchorIdx,
+					usage: Usage{Available: true, InputTokens: 500000, OutputTokens: 250},
+					generation: GenerationRecord{
+						ConfigurationID: "configuration",
+						Model:           spec,
+						ContextDigest:   referenceUsageDigest(projectedReq),
+					},
+				},
+			}
+			s := Session{config: Config{Budget: BudgetPolicy{OutputTokens: reservation, SafetyMargin: 1}, MaxContextBytes: 1 << 20}}
+			got, err := s.fitContext(context.Background(), model, view, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.EstimatedInput != 500250 || got.anchor == nil || got.anchor.index != tc.wantIdx || got.facts == nil || got.facts.usageIndex != tc.wantIdx {
+				t.Fatalf("projected anchor was not remapped and reused: est=%d anchor=%+v facts=%+v", got.EstimatedInput, got.anchor, got.facts)
+			}
+		})
+	}
+}
+
+func TestRemapContextUsageAnchorEdgeCases(t *testing.T) {
+	anchor := &contextUsageAnchor{index: 2, usage: Usage{Available: true, InputTokens: 1000, OutputTokens: 50}}
+	dup := Message{Role: RoleAssistant, Content: Text("same")}
+	dropped := Message{Role: RoleAssistant, Content: []Content{{Type: "reasoning", Text: "only"}}}
+	before := []Message{User("u1"), dropped, dup, User("u2"), dup}
+	after := []Message{User("u1"), dup, User("u2"), dup}
+	// Simulate selectRequestMessages where byDigest records the last duplicate index (4).
+	selection := []int{0, 4, 3, 4}
+	remapped := remapContextUsageAnchor(anchor, before, after, selection)
+	if remapped == nil || remapped.index != 1 || anchor.index != 2 {
+		t.Fatalf("duplicate-shadowed anchor did not align by suffix without mutating original: remapped=%+v original=%+v", remapped, anchor)
+	}
+	if got := remapContextUsageAnchor(nil, before, after, selection); got != nil {
+		t.Fatalf("nil anchor produced %+v", got)
+	}
+	if got := remapContextUsageAnchor(&contextUsageAnchor{index: 99}, before, after, selection); got != nil {
+		t.Fatalf("out-of-range anchor produced %+v", got)
+	}
+	if got := remapContextUsageAnchor(&contextUsageAnchor{index: 1}, before, after, selection); got != nil {
+		t.Fatalf("dropped anchor was not cleared: %+v", got)
+	}
+}
