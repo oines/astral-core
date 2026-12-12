@@ -14,6 +14,7 @@ type RetryPolicy struct {
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 	RequestTimeout time.Duration
+	IdleTimeout    time.Duration
 }
 
 // Session owns one execution lifecycle and one durable history cursor. Store,
@@ -144,7 +145,10 @@ func configureSession(config Config, id string) (*Session, error) {
 		config.Retry.MaxBackoff = 5 * time.Second
 	}
 	if config.Retry.RequestTimeout == 0 {
-		config.Retry.RequestTimeout = 4 * time.Minute
+		config.Retry.RequestTimeout = 30 * time.Minute
+	}
+	if config.Retry.IdleTimeout == 0 {
+		config.Retry.IdleTimeout = 4 * time.Minute
 	}
 	if config.MaxParallelTools == 0 {
 		config.MaxParallelTools = 8
@@ -164,7 +168,7 @@ func configureSession(config Config, id string) (*Session, error) {
 	if config.Compaction.SystemPrompt == "" {
 		config.Compaction.SystemPrompt = defaultSummaryPrompt
 	}
-	if config.MaxContextBytes < 4096 || config.Retry.MaxAttempts < 1 || config.Retry.InitialBackoff < 0 || config.Retry.MaxBackoff < config.Retry.InitialBackoff || config.Retry.RequestTimeout < 0 || config.MaxParallelTools < 1 || config.MaxSteeringPerTurn < 1 || config.MaxSteeringPerTurn > 16 || config.MaxTurns < 0 || config.Budget.OutputTokens < 0 || config.Budget.SafetyMargin < 0 || config.Compaction.ReserveTokens < 0 || config.Compaction.OutputTokens < 0 || config.Compaction.KeepRecentTokens < 0 {
+	if config.MaxContextBytes < 4096 || config.Retry.MaxAttempts < 1 || config.Retry.InitialBackoff < 0 || config.Retry.MaxBackoff < config.Retry.InitialBackoff || config.Retry.RequestTimeout < 0 || config.Retry.IdleTimeout < 0 || config.MaxParallelTools < 1 || config.MaxSteeringPerTurn < 1 || config.MaxSteeringPerTurn > 16 || config.MaxTurns < 0 || config.Budget.OutputTokens < 0 || config.Budget.SafetyMargin < 0 || config.Compaction.ReserveTokens < 0 || config.Compaction.OutputTokens < 0 || config.Compaction.KeepRecentTokens < 0 {
 		return nil, fmtInvalid("invalid execution policy")
 	}
 	for _, budget := range config.Compaction.ModelBudgets {

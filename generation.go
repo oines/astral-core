@@ -3,6 +3,8 @@ package astral
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -80,18 +82,24 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 		attemptID := current.ID
 		status := AttemptStatus{RunID: call.runID, TurnID: call.turnID, AttemptID: attemptID, Purpose: call.purpose, Attempt: attempt, MaxAttempts: policy.MaxAttempts, State: "running"}
 		s.publishAttempt(EventAttemptStart, status)
-		requestCtx, cancel := context.WithTimeout(ctx, policy.RequestTimeout)
+		requestCtx, idleWatchdog, cancel := newAttemptContext(ctx, policy.RequestTimeout, policy.IdleTimeout)
 		streamModel, streamInput := model, frozen
 		if execution != nil {
 			streamModel, streamInput = preparedExecutionModel{Model: model, execution: execution}, Request{}
 		}
 		reply, err := stream(requestCtx, streamModel, streamInput, func(event ModelEvent) {
+			idleWatchdog.touch()
 			if call.purpose == "generation" {
 				s.publish(Event{Type: EventMessageUpdate, RunID: call.runID, TurnID: call.turnID, AttemptID: attemptID, Model: &event})
 			}
 		})
+		idleWatchdog.stop()
 		err = requestError(ctx, requestCtx, err)
-		if reply.Message.FinishReason == FinishCancelled {
+		if ctx.Err() == nil && errors.Is(requestCtx.Err(), context.DeadlineExceeded) {
+			if reply.Message.FinishReason == FinishCancelled {
+				reply.Message.FinishReason = FinishError
+			}
+		} else if reply.Message.FinishReason == FinishCancelled {
 			err = errors.Join(err, context.Canceled)
 		}
 		cancel()
@@ -210,6 +218,82 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 	}
 	return modelResult{}, ErrIncompleteResponse
 }
+
+type timeoutCauseContext struct {
+	context.Context
+}
+
+func (c timeoutCauseContext) Err() error {
+	if err := c.Context.Err(); err != nil {
+		if errors.Is(context.Cause(c.Context), context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	return nil
+}
+
+type idleWatchdog struct {
+	started    time.Time
+	limit      time.Duration
+	lastActive atomic.Int64
+	cancel     context.CancelCauseFunc
+	mu         sync.Mutex
+	stopped    bool
+	timer      *time.Timer
+}
+
+func (w *idleWatchdog) touch() {
+	if w != nil {
+		w.lastActive.Store(int64(time.Since(w.started)))
+	}
+}
+
+func (w *idleWatchdog) check() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	last := time.Duration(w.lastActive.Load())
+	idle := time.Since(w.started) - last
+	if remaining := w.limit - idle; remaining > 0 {
+		w.timer.Reset(remaining)
+		return
+	}
+	w.stopped = true
+	w.cancel(context.DeadlineExceeded)
+}
+
+func (w *idleWatchdog) stop() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+}
+
+func newAttemptContext(parent context.Context, total, idle time.Duration) (context.Context, *idleWatchdog, func()) {
+	totalCtx, cancelTotal := context.WithTimeout(parent, total)
+	if idle <= 0 || idle >= total {
+		return totalCtx, nil, cancelTotal
+	}
+	idleCtx, cancelIdle := context.WithCancelCause(totalCtx)
+	watchdog := &idleWatchdog{started: time.Now(), limit: idle, cancel: cancelIdle}
+	watchdog.mu.Lock()
+	watchdog.timer = time.AfterFunc(idle, watchdog.check)
+	watchdog.mu.Unlock()
+	return timeoutCauseContext{Context: idleCtx}, watchdog, func() {
+		watchdog.stop()
+		cancelIdle(nil)
+		cancelTotal()
+	}
+}
+
 func requestError(parent, request context.Context, err error) error {
 	if parent.Err() != nil {
 		return parent.Err()
