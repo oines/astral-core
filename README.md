@@ -148,7 +148,7 @@ config.CollectContext = func(ctx context.Context, boundary core.ContextBoundary)
 
 默认 `Config.EstimateTokens` 收到独立可变副本。估算器已保证只读时，可改用 `Config.EstimateTokensReadOnly` 借用请求，避免每轮复制整段历史；两者只能设置一个。只读估算器不得修改输入，或在返回后保留可变访问。Core 始终调用所配置的估算器，不依赖具体 Host 或模型 SDK。
 
-普通生成和摘要共用一套尝试策略：默认总共 3 次，包含首次；从 1 秒指数退避到 5 秒，较长的有效 Retry-After 优先；每次请求超时 4 分钟。明确永久错误和用户取消直接停止。网络重试复用冻结请求，不重新消费输入、扫描环境、摘要或执行工具。
+普通生成和摘要共用一套尝试策略：默认总共 3 次，包含首次；从 1 秒指数退避到 5 秒，较长的有效 Retry-After 优先；每次请求空闲超时 4 分钟、总时长上限 30 分钟。明确永久错误和用户取消直接停止。网络重试复用冻结请求，不重新消费输入、扫描环境、摘要或执行工具。
 
 `ModelRequestRecoverer` 可以对明确拒绝的 Provider 回放状态修复一次请求副本，占用同一个总尝试预算，并重新检查协议及 Token/字节预算。没有自动模型 fallback。
 

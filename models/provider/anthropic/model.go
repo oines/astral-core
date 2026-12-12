@@ -5,6 +5,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -490,7 +491,7 @@ func (m *Model) streamBody(ctx context.Context, body any, emit func(core.ModelEv
 	if err != nil {
 		reply.Message.FinishReason = core.FinishError
 		reply.Message.ErrorMessage = err.Error()
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			reply.Message.FinishReason = core.FinishCancelled
 		}
 		for i, p := range reply.Message.Content {
