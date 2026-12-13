@@ -103,6 +103,10 @@ func projectPath(path []Entry, validate bool) (Context, error) {
 	if checkpoint != nil {
 		view.Request.Messages = append(view.Request.Messages, Message{Role: RoleUser, ContextKind: "summary", Content: Text(checkpoint.Compaction.Summary)})
 		view.Sources = append(view.Sources, checkpoint.ID)
+		if checkpoint.Compaction.BoundaryNotice != "" {
+			view.Request.Messages = append(view.Request.Messages, Message{Role: RoleUser, ContextKind: "compaction.boundary", Content: Text(checkpoint.Compaction.BoundaryNotice)})
+			view.Sources = append(view.Sources, checkpoint.ID)
+		}
 	}
 	visible := path[start:]
 	if err := validateToolTimeline(visible); err != nil {

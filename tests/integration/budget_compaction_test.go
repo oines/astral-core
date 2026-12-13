@@ -273,7 +273,7 @@ func TestCompactionKeepsNativeInputAndSummarizesContextNormally(t *testing.T) {
 		t.Fatalf("expected one summary request per compaction, got %d", len(requests))
 	}
 	updated := requests[1]
-	wantRoles := []astral.Role{astral.RoleUser, astral.RoleAssistant, astral.RoleUser, astral.RoleAssistant, astral.RoleTool, astral.RoleTool, astral.RoleUser}
+	wantRoles := []astral.Role{astral.RoleUser, astral.RoleUser, astral.RoleAssistant, astral.RoleUser, astral.RoleAssistant, astral.RoleTool, astral.RoleTool, astral.RoleUser}
 	if len(updated.Messages) != len(wantRoles) {
 		t.Fatalf("unexpected updated summary sequence: %d messages", len(updated.Messages))
 	}
@@ -286,15 +286,18 @@ func TestCompactionKeepsNativeInputAndSummarizesContextNormally(t *testing.T) {
 	if previous.ContextKind != "summary" || !reflect.DeepEqual(previous.Content, astral.Text(record.Summary)) {
 		t.Fatal("subsequent compaction lost the previous summary")
 	}
-	if !reflect.DeepEqual(updated.Messages[1].Content, astral.Text("recent answer")) || !reflect.DeepEqual(updated.Messages[2].Content, astral.Text("continue work after the first compaction")) {
+	if updated.Messages[1].ContextKind != "compaction.boundary" || !reflect.DeepEqual(updated.Messages[1].Content, astral.Text(astral.DefaultCompactionBoundaryNotice)) {
+		t.Fatal("subsequent compaction lost the truncation boundary notice")
+	}
+	if !reflect.DeepEqual(updated.Messages[2].Content, astral.Text("recent answer")) || !reflect.DeepEqual(updated.Messages[3].Content, astral.Text("continue work after the first compaction")) {
 		t.Fatal("subsequent compaction reordered retained and new conversation")
 	}
 	wantCalls := []astral.ToolCall{call("new-a", "large", `{"value":"a"}`), call("new-b", "large", `{"value":"b"}`)}
-	if !reflect.DeepEqual(updated.Messages[3].ToolCalls(), wantCalls) {
+	if !reflect.DeepEqual(updated.Messages[4].ToolCalls(), wantCalls) {
 		t.Fatal("subsequent compaction changed tool calls, arguments or order")
 	}
 	for i, call := range wantCalls {
-		result := updated.Messages[4+i]
+		result := updated.Messages[5+i]
 		if result.ToolCallID != call.ID || result.Name != call.Name || !reflect.DeepEqual(result.Content, astral.Text(large)) {
 			t.Fatal("subsequent compaction lost a full tool result or its position after the corresponding calls")
 		}
