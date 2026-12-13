@@ -100,15 +100,16 @@ type InputClear struct {
 }
 
 type CompactionRecord struct {
-	AttemptID     string            `json:"attempt_id,omitempty"`
-	ThroughID     string            `json:"through_id"`
-	Summary       string            `json:"summary"`
-	ModelID       string            `json:"model_id"`
-	ModelRevision string            `json:"model_revision,omitempty"`
-	Options       GenerationOptions `json:"options,omitempty"`
-	InputTokens   int               `json:"input_tokens"`
-	Usage         Usage             `json:"usage,omitempty"`
-	Instructions  string            `json:"instructions,omitempty"`
+	AttemptID      string            `json:"attempt_id,omitempty"`
+	ThroughID      string            `json:"through_id"`
+	Summary        string            `json:"summary"`
+	BoundaryNotice string            `json:"boundary_notice,omitempty"`
+	ModelID        string            `json:"model_id"`
+	ModelRevision  string            `json:"model_revision,omitempty"`
+	Options        GenerationOptions `json:"options,omitempty"`
+	InputTokens    int               `json:"input_tokens"`
+	Usage          Usage             `json:"usage,omitempty"`
+	Instructions   string            `json:"instructions,omitempty"`
 }
 
 type RunRecord struct {

@@ -48,12 +48,6 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 			break
 		}
 	}
-	if keepStart == 0 && force {
-		keepStart = groups[len(groups)/2].start
-	}
-	if keepStart == 0 {
-		return CompactionRecord{}, ErrCompactionNoProgress
-	}
 	indices := map[string]int{}
 	for i, e := range path {
 		indices[e.ID] = i
@@ -65,6 +59,22 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 			previousThrough = indices[e.Compaction.ThroughID]
 			summaryID = e.ID
 		}
+	}
+	if keepStart == 0 && force {
+		if summaryID == "" {
+			keepStart = groups[len(groups)/2].start
+		} else {
+			nonSummary := 0
+			for nonSummary < len(groups) && view.Sources[groups[nonSummary].start] == summaryID {
+				nonSummary++
+			}
+			if rem := len(groups) - nonSummary; rem >= 2 {
+				keepStart = groups[nonSummary+rem/2].start
+			}
+		}
+	}
+	if keepStart == 0 {
+		return CompactionRecord{}, ErrCompactionNoProgress
 	}
 	through := previousThrough
 	for _, source := range view.Sources[:keepStart] {
@@ -208,7 +218,7 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 	if summary == "" {
 		return CompactionRecord{}, fmtInvalid("empty summary")
 	}
-	record := CompactionRecord{AttemptID: reply.attemptID, ThroughID: path[through].ID, Summary: summary, ModelID: summaryModelID, ModelRevision: request.ModelRevision, Options: request.Options, InputTokens: inputTokens, Usage: reply.Usage, Instructions: instructions}
+	record := CompactionRecord{AttemptID: reply.attemptID, ThroughID: path[through].ID, Summary: summary, BoundaryNotice: DefaultCompactionBoundaryNotice, ModelID: summaryModelID, ModelRevision: request.ModelRevision, Options: request.Options, InputTokens: inputTokens, Usage: reply.Usage, Instructions: instructions}
 	return record, nil
 }
 

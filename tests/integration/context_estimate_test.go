@@ -360,8 +360,8 @@ func TestDefaultCompactionKeepsTwentyThousandTokensInCompleteGroups(t *testing.T
 		t.Fatal(err)
 	}
 	view, err := s.InspectContext(context.Background())
-	if err != nil || len(view.Request.Messages) != 5 || view.Request.Messages[0].ContextKind != "summary" {
-		t.Fatalf("retention did not keep four complete 6000-token groups: %d %v", len(view.Request.Messages), err)
+	if err != nil || len(view.Request.Messages) != 6 || view.Request.Messages[0].ContextKind != "summary" || view.Request.Messages[1].ContextKind != "compaction.boundary" {
+		t.Fatalf("retention did not keep summary + boundary + four complete 6000-token groups: %d %v", len(view.Request.Messages), err)
 	}
 }
 
