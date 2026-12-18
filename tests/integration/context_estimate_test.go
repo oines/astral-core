@@ -301,7 +301,7 @@ func TestUsageMissingFlagsPreserveLegacyJSON(t *testing.T) {
 	}
 }
 
-func TestPiThresholdSummaryAllowanceAndDynamicOutput(t *testing.T) {
+func TestDynamicThresholdSummaryAllowanceAndOutput(t *testing.T) {
 	var input atomic.Int64
 	input.Store(100)
 	m := model(func(context.Context, int, core.Request, func(core.ModelEvent)) (core.Reply, error) {
@@ -324,20 +324,20 @@ func TestPiThresholdSummaryAllowanceAndDynamicOutput(t *testing.T) {
 	if got := m.observed()[0].MaxOutputTokens; got != 80000 {
 		t.Fatalf("default output=%d", got)
 	}
-	input.Store(100000 - 16384)
+	input.Store(100000 - 15000)
 	waitOK(t, start(t, s, "at threshold"))
 	if len(summary.observed()) != 0 {
 		t.Fatal("compaction threshold must be strictly greater")
 	}
-	if got := m.observed()[1].MaxOutputTokens; got != 12288 {
+	if got := m.observed()[1].MaxOutputTokens; got != 10904 {
 		t.Fatalf("dynamic output=%d", got)
 	}
 	input.Add(1)
 	waitOK(t, start(t, s, "over threshold"))
-	if len(summary.observed()) != 1 || summary.observed()[0].MaxOutputTokens != 13107 {
+	if len(summary.observed()) != 1 || summary.observed()[0].MaxOutputTokens != 20000 {
 		t.Fatalf("summary allowance: %+v", summary.observed())
 	}
-	if got := m.observed()[2].MaxOutputTokens; got != 12287 {
+	if got := m.observed()[2].MaxOutputTokens; got != 10903 {
 		t.Fatalf("dynamic output after compact=%d", got)
 	}
 }
@@ -360,8 +360,8 @@ func TestDefaultCompactionKeepsTwentyThousandTokensInCompleteGroups(t *testing.T
 		t.Fatal(err)
 	}
 	view, err := s.InspectContext(context.Background())
-	if err != nil || len(view.Request.Messages) != 6 || view.Request.Messages[0].ContextKind != "summary" || view.Request.Messages[1].ContextKind != "compaction.boundary" {
-		t.Fatalf("retention did not keep summary + boundary + four complete 6000-token groups: %d %v", len(view.Request.Messages), err)
+	if err != nil || len(view.Request.Messages) != 7 || view.Request.Messages[6].ContextKind != "compaction.history_end" || view.Request.Messages[0].ContextKind != "summary" || view.Request.Messages[1].ContextKind != "compaction.boundary" {
+		t.Fatalf("retention did not keep summary + boundary + four complete 6000-token groups + history end: %d %v", len(view.Request.Messages), err)
 	}
 }
 

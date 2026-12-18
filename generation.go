@@ -3,6 +3,7 @@ package astral
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -104,7 +105,11 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 		}
 		cancel()
 		if err == nil {
-			err = validateReply(reply)
+			if call.purpose == "compaction" && usablePartialSummary(reply.Message) {
+				err = validateMessage(reply.Message)
+			} else {
+				err = validateReply(reply)
+			}
 		}
 		if err == nil {
 			err = validateToolBatch(reply.Message, frozen.Tools)
@@ -123,6 +128,12 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 			if call.purpose == "generation" {
 				entryID = newID()
 				generation := generationProvenanceWithFacts(current, frozen, reply.Message, call.facts)
+				for _, part := range reply.Message.Content {
+					if part.ToolCall != nil && part.ToolCall.Name == "handoff" {
+						generation.Handoff = slices.ContainsFunc(frozen.Tools, nativeHandoff)
+						break
+					}
+				}
 				entries = []Entry{{Kind: EntryMessage, ID: entryID, RunID: call.runID, TurnID: call.turnID, Message: &reply.Message, Usage: reply.Usage, Generation: &generation}}
 				outcome.EntryID, outcome.Reply = entryID, nil
 			}

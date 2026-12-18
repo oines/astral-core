@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 type prepareOptions struct {
@@ -79,7 +80,18 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 	if err != nil {
 		return preparedStep{}, summary, err
 	}
-	old, err := projectPrepared(path)
+	var policy *HandoffPolicy
+	var handoff *Entry
+	if options.generation {
+		policy, err = s.handoffPolicy(ctx)
+		if err != nil {
+			return preparedStep{}, summary, err
+		}
+		if !options.compact {
+			handoff = pendingHandoff(path, options.runID)
+		}
+	}
+	old, err := projectPath(path, false, policy != nil)
 	if err != nil {
 		return preparedStep{}, summary, err
 	}
@@ -98,8 +110,12 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 	}
 	// Collect fresh environment before the first decision, then rebuild it
 	// after a summary. No draft becomes history until the final check passes.
+	var messageAt, draftAt int
 	build := func(base Context, compactionID string) (Context, []Entry, error) {
 		view := base
+		if policy != nil {
+			view.Request.Tools = append(slices.Clip(view.Request.Tools), handoffDefinition(policy.ToolDescription))
+		}
 		// Appending to this candidate must not overwrite the base projection.
 		// Payloads stay borrowed until PrepareRequest's isolated boundary.
 		view.Request.Messages = append([]Message(nil), base.Request.Messages...)
@@ -146,6 +162,7 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 				add(entry)
 			}
 		}
+		messageAt, draftAt = len(view.Request.Messages), len(entries)
 		for _, record := range selected {
 			item := record.Entry.Input
 			if item.Kind == InputContext {
@@ -159,26 +176,53 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 		}
 		return view, entries, nil
 	}
-	candidate, drafts, err := build(old, "")
-	if err != nil {
-		return preparedStep{}, summary, err
-	}
+	var candidate Context
+	var drafts []Entry
 	budget := s.compactionBudget(model)
 	keepTokens := budget.KeepRecentTokens
-	needsCompact := options.compact
+	needsCompact := options.compact || handoff != nil
 	var budgetErr error
 	// A forced compaction discards this candidate. Only automatic compaction
 	// needs its budget to decide whether to summarize and how much to retain.
-	if !options.compact {
-		incomingMessages := candidate.Request.Messages[len(old.Request.Messages):]
-		candidate, budgetErr = s.fitContext(ctx, model, candidate, options.generation)
+	if options.compact {
+		if _, _, err = build(old, ""); err != nil {
+			return preparedStep{}, summary, err
+		}
+	}
+	if !needsCompact {
+		raw, initial, buildErr := build(old, "")
+		if buildErr != nil {
+			return preparedStep{}, summary, buildErr
+		}
+		drafts = initial
+		incomingMessages := raw.Request.Messages[len(old.Request.Messages):]
+		candidate, budgetErr = s.fitContext(ctx, model, raw, options.generation)
 		if budgetErr != nil && !errors.Is(budgetErr, ErrBudget) {
 			return preparedStep{}, summary, budgetErr
 		}
-		near := candidate.EstimatedInput > model.Spec().ContextWindow-budget.ReserveTokens
-		needsCompact = !s.config.Compaction.Disabled && (errors.Is(budgetErr, ErrBudget) || near)
+		window := model.Spec().ContextWindow
+		trigger := window - budget.ReserveTokens
+		needsCompact = !s.config.Compaction.Disabled && (budgetErr != nil || candidate.EstimatedInput > trigger)
+		if policy != nil && !needsCompact && budgetErr == nil {
+			if reminder := policy.reminder(candidate.EstimatedInput, window, trigger, old.reminderThreshold); reminder != nil {
+				entry := Entry{ID: newID(), Kind: EntryContext, RunID: options.runID, Message: reminder}
+				raw.Request.Messages = slices.Insert(slices.Clip(raw.Request.Messages), messageAt, *reminder)
+				raw.Sources = slices.Insert(slices.Clip(raw.Sources), messageAt, entry.ID)
+				withReminder, fitErr := s.fitContext(ctx, model, raw, true)
+				if fitErr != nil && !errors.Is(fitErr, ErrBudget) {
+					return preparedStep{}, summary, fitErr
+				}
+				if fitErr == nil && withReminder.EstimatedInput <= trigger {
+					candidate = withReminder
+					drafts = slices.Insert(drafts, draftAt, entry)
+				} else {
+					needsCompact = !s.config.Compaction.Disabled
+				}
+			}
+		}
 		if needsCompact {
 			incoming := old
+			incoming.Request.Tools = raw.Request.Tools
 			incoming.anchor = nil
 			incoming.Request.Messages = clone(incomingMessages)
 			incoming, incomingErr := s.fitContext(ctx, model, incoming, false)
@@ -193,7 +237,11 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 		}
 	}
 	if needsCompact {
-		summary, err = s.draftCompaction(ctx, options.instructions, model, path, keepTokens, options.overflow, options.runID, options.turnID)
+		if handoff != nil {
+			summary, err = s.draftHandoff(ctx, model, path, handoff, policy, keepTokens)
+		} else {
+			summary, err = s.draftCompaction(ctx, options.instructions, model, path, keepTokens, options.overflow, options.runID, options.turnID)
+		}
 		if err != nil {
 			if options.compact || budgetErr != nil || !errors.Is(err, ErrCompactionNoProgress) {
 				return preparedStep{}, summary, err
@@ -210,7 +258,7 @@ func (s *Session) prepareCandidate(ctx context.Context, options prepareOptions) 
 				return preparedStep{}, summary, err
 			}
 			drafts = append([]Entry{compaction}, drafts...)
-			candidate, err = s.fitContext(ctx, model, candidate, options.generation)
+			candidate, err = s.fitCompactedContext(ctx, model, candidate, options.generation, path, &summary)
 			if err != nil {
 				return preparedStep{}, summary, err
 			}

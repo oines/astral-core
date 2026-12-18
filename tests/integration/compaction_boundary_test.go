@@ -75,6 +75,9 @@ func TestCompactionBoundaryEndToEndRebuildAndForcedSecondCompaction(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Count(requestText(view2.Request), astral.DefaultHistoryEndNotice) != 1 {
+		t.Fatal("expected one closing marker after repeated compaction")
+	}
 	boundaryCount := 0
 	for _, msg := range view2.Request.Messages {
 		if msg.ContextKind == "compaction.boundary" {

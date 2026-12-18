@@ -53,3 +53,27 @@ func TestCompactionBoundaryProjectionAndValidation(t *testing.T) {
 		t.Fatal("expected invalid UTF-8 boundary_notice to fail validation")
 	}
 }
+
+func TestCompactionReserveFollowsCurrentModelAndOverrides(t *testing.T) {
+	var s Session
+	s.config.Compaction.ModelBudgets = map[string]CompactionBudget{"custom": {ReserveTokens: 7000, KeepRecentTokens: 2400}}
+	for _, tt := range []struct {
+		id           string
+		window, want int
+	}{
+		{"small", 16384, 2457},
+		{"medium", 128000, 19200},
+		{"large", 384000, 32768},
+		{"million", 1000000, 32768},
+		{"custom", 384000, 7000},
+	} {
+		model := ModelFunc{Specification: ModelSpec{ID: tt.id, ContextWindow: tt.window}}
+		if got := s.compactionBudget(model).ReserveTokens; got != tt.want {
+			t.Errorf("%s reserve = %d, want %d", tt.id, got, tt.want)
+		}
+	}
+	s.config.Compaction.ReserveTokens = 10000
+	if got := s.compactionBudget(ModelFunc{Specification: ModelSpec{ID: "other", ContextWindow: 128000}}).ReserveTokens; got != 10000 {
+		t.Fatalf("explicit reserve = %d", got)
+	}
+}

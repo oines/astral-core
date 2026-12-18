@@ -136,7 +136,9 @@ config.CollectContext = func(ctx context.Context, boundary core.ContextBoundary)
 
 ## 重试与模型记录
 
-预算默认采用 Pi 的数值：`Compaction.ReserveTokens = 16384`，输入超过 `ContextWindow - ReserveTokens` 才触发提前压缩；`KeepRecentTokens = 20000`，按完整消息/工具批次保留；摘要输出上限为预留量的 80%（默认 13107），并受摘要模型最大输出限制。`Compaction.ModelBudgets` 可按普通模型 ID 覆盖预留量和保留量。
+默认在完整输入超过 `ContextWindow - ReserveTokens` 或无法满足预算时压缩。预留量为当前模型窗口的 15% 向下取整，最多 32,768 tokens。`KeepRecentTokens` 默认 20,000，保留完整消息和工具批次。`Compaction.ModelBudgets` 可按模型覆盖预留量和保留量。摘要输出取模型上限、显式 `Compaction.OutputTokens`（如有）和扣除摘要输入及安全余量后剩余空间中的最小值。同一模型默认继承已解析的推理配置。
+
+主动交接默认关闭。在 `Config.Compaction` 设置 `Handoff: &core.HandoffPolicy{}` 后，模型可独占调用 `handoff`，为自己撰写摘要、选择是否保留近期原文，然后在同一 Run 自动继续。默认在压缩触发线的 80% 提醒一次。Host 可以通过 `Reminders` 定义各档阈值与文案，也可以通过 `ResolveHandoff` 在新请求边界切换策略。详见[上下文交接契约](docs/contracts.md#主动交接与上下文提醒)。
 
 普通输出按 `min(期望输出或模型最大输出, ContextWindow - 输入 - SafetyMargin)` 计算，`SafetyMargin` 默认 4096，不叠加到提前压缩阈值或 `MaxInputTokens` 上。没有至少一个 token 的可用输出空间时拒绝发送。`MaxInputTokens` 和字节上限仍独立检查。
 
@@ -156,7 +158,7 @@ config.CollectContext = func(ctx context.Context, boundary core.ContextBoundary)
 
 每次外部调用前保存独立的 `ModelAttempt`。`RequestInput` 固定 Rollout、祖先路径 Head、Configuration、模型规格、最终目标的无密钥快照、消息选择和必要的准备/修复差异；完整 Request 只在内存中组装，不按轮次复制图片、历史消息或 opaque reasoning。`Attempts().Request` 只读取固定边界内的有效上下文并核对内容摘要，不重新采集环境或调用模型。
 
-成功回复与 Attempt 完成通过一次提交确认，正文只存在于被采用的消息节点；Attempt 保存结果节点引用和用量。失败片段与未采用的摘要只存在于 Attempt，采用摘要时原子移入 Compaction 节点。失败、取消和 Length 回复不会触发工具，也不会进入后续普通请求或摘要。
+成功回复与 Attempt 完成通过一次提交确认，正文只存在于被采用的消息节点；Attempt 保存结果节点引用和用量。失败片段与未采用的摘要只存在于 Attempt，采用摘要时原子移入 Compaction 节点。普通生成中的失败、取消和 Length 回复不会触发工具，也不会进入后续请求。只有摘要请求可以采用因输出上限截断的非空正文，此时边界提示会标明截断，记录保留真实结束原因。
 
 进程在输入提交后、回复提交前退出，重开保留未完成 Attempt。显式 Continue 通过 RestoreModel 恢复冻结目标，创建关联到原尝试的新 Attempt，复用同一份冻结输入；已经确认的回复不会重新生成。远端请求可能已执行，不能保证网络调用恰好一次。正常失败或明确取消会结束这次生成，之后 Continue 可应用排队输入与新配置。
 

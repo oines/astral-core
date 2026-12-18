@@ -125,6 +125,10 @@ type registeredTool struct {
 }
 
 func (a *Session) toolFor(def ToolDefinition) (registeredTool, error) {
+	if nativeHandoff(def) {
+		schema, err := compileSchema(def.Parameters)
+		return registeredTool{tool: ToolFunc{Spec: def}, definition: def, schema: schema}, err
+	}
 	t, ok := a.tools[def.Name]
 	if !ok || !sameJSON(t.definition, def) {
 		return registeredTool{}, fmt.Errorf("tool %q is missing or changed; explicitly reconfigure the session", def.Name)

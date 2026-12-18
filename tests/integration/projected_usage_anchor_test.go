@@ -119,7 +119,7 @@ func TestUsageAnchorAndAutoCompactionSurviveModelSwitchWithNativeReplay(t *testi
 	eachStore(t, func(t *testing.T, store core.Store) {
 		ctx := context.Background()
 		const window = 100000
-		const reserve = 16384 // default threshold: 83,616
+		const reserve = 16384 // explicit threshold: 83,616
 
 		primaryServer, primaryGen, primarySummary := newResponsesFixtureServer(t, "primary-model", func(call int, isSummary bool, _ map[string]any) responsesUsageReply {
 			if isSummary {
