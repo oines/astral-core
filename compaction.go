@@ -24,29 +24,26 @@ func (s *Session) Compact(ctx context.Context, instructions string) (CompactionR
 	return record, err
 }
 func (s *Session) draftCompaction(ctx context.Context, instructions string, normalModel Model, path []Entry, keepTokens int, force bool, runID, turnID string) (CompactionRecord, error) {
-	view, err := projectBorrowed(path)
+	base, err := projectBorrowed(path)
 	if err != nil {
 		return CompactionRecord{}, err
+	}
+	// Freeze against the same canonical history used by RebuildRequest.
+	// Reminders are omitted only from the selected summary input.
+	view := base
+	if base.reminderThreshold > 0 {
+		view, err = projectPath(path, false, false)
+		if err != nil {
+			return CompactionRecord{}, err
+		}
 	}
 	groups := contextGroups(view.Request.Messages)
 	if len(groups) < 2 {
 		return CompactionRecord{}, ErrCompactionNoProgress
 	}
-	keepStart := len(view.Request.Messages)
-	for i := len(groups) - 1; i >= 0; i-- {
-		keepStart = groups[i].start
-		request := Request{ModelID: normalModel.Spec().ID, ModelRevision: normalModel.Spec().Revision, Messages: view.Request.Messages[keepStart:], MaxOutputTokens: outputReservation(s.config.Budget.OutputTokens, normalModel.Spec())}
-		request, err := projectRequest(ctx, normalModel, request)
-		if err != nil {
-			return CompactionRecord{}, err
-		}
-		count, err := estimate(ctx, normalModel, request)
-		if err != nil {
-			return CompactionRecord{}, err
-		}
-		if count >= keepTokens {
-			break
-		}
+	keepStart, err := s.recentStart(ctx, normalModel, view.Request.Messages, groups, keepTokens)
+	if err != nil {
+		return CompactionRecord{}, err
 	}
 	indices := map[string]int{}
 	for i, e := range path {
@@ -93,6 +90,11 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 	var selectedSources []string
 	for i, message := range view.Request.Messages {
 		source := view.Sources[i]
+		// The previous end marker belongs to the history preceding it. It
+		// cannot close a partial selection that ends before that history does.
+		if source == summaryID && message.ContextKind == historyEndKind && len(selected) != i {
+			continue
+		}
 		if source == summaryID || indices[source] <= through {
 			selected = append(selected, message)
 			selectedSources = append(selectedSources, source)
@@ -112,6 +114,8 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 			return CompactionRecord{}, err
 		}
 		summaryOptions = resolvedOptions(summaryModel)
+	} else if summaryOptions.Reasoning == (ReasoningOptions{}) {
+		summaryOptions.Reasoning = resolvedOptions(normalModel).Reasoning
 	}
 	// A newer ordinary reply may be in the retained tail. Only usage whose
 	// complete prefix is selected for this summary can anchor its estimate.
@@ -146,31 +150,32 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 		}
 	}
 	summaryModelID := summaryModel.Spec().ID
-	output := s.config.Compaction.OutputTokens
-	if output == 0 {
-		reserve := s.compactionBudget(normalModel).ReserveTokens
-		// floor(0.8 * reserve), without overflowing a host-supplied integer.
-		output = max(1, reserve/5*4+reserve%5*4/5)
-	}
-	output = outputReservation(output, summaryModel.Spec())
+	spec := summaryModel.Spec()
+	output := outputReservation(s.config.Compaction.OutputTokens, spec)
 	baseRequest := Request{ModelID: summaryModelID, ModelRevision: summaryModel.Spec().Revision, SystemPrompt: s.config.Compaction.SystemPrompt, MaxOutputTokens: output, Options: summaryOptions}
 	build := func(messages []Message) (Request, error) {
 		candidate := baseRequest
 		candidate.Messages = summaryMessages(messages, instructions)
 		return projectRequest(ctx, summaryModel, candidate)
 	}
-	check := func(request Request) (int, error) {
-		tokens, err := estimateCompaction(ctx, summaryModel, source, request)
+	check := func(request *Request) (int, error) {
+		tokens, err := estimateCompaction(ctx, summaryModel, source, *request)
 		if err != nil {
 			return 0, err
 		}
-		return tokens, s.checkEstimatedRequestBudget(ctx, summaryModel, request, tokens)
+		// Bound the output only after estimating the complete native input.
+		room := spec.ContextWindow - s.config.Budget.SafetyMargin
+		if tokens >= room {
+			return tokens, &BudgetError{Input: tokens, Output: 1, Margin: s.config.Budget.SafetyMargin, Window: spec.ContextWindow}
+		}
+		request.MaxOutputTokens = min(output, room-tokens)
+		return tokens, s.checkEstimatedRequestBudget(ctx, summaryModel, *request, tokens)
 	}
 	request, err := build(selected)
 	if err != nil {
 		return CompactionRecord{}, err
 	}
-	inputTokens, fitErr := check(request)
+	inputTokens, fitErr := check(&request)
 	// First try the entire input. Only copies of tool-result text are reduced,
 	// and only if the independent summarizer's window actually requires it.
 	if errors.Is(fitErr, ErrBudget) {
@@ -191,7 +196,7 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 			if err != nil {
 				return CompactionRecord{}, err
 			}
-			inputTokens, fitErr = check(request)
+			inputTokens, fitErr = check(&request)
 		}
 	}
 	if fitErr != nil {
@@ -200,7 +205,7 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 		}
 		return CompactionRecord{}, fitErr
 	}
-	reply, err := s.callModel(ctx, summaryModel, request, modelCall{runID: runID, turnID: turnID, purpose: "compaction", base: view})
+	reply, err := s.callModel(ctx, summaryModel, request, modelCall{runID: runID, turnID: turnID, purpose: "compaction", base: base})
 	if err != nil {
 		return CompactionRecord{}, err
 	}
@@ -218,7 +223,10 @@ func (s *Session) draftCompaction(ctx context.Context, instructions string, norm
 	if summary == "" {
 		return CompactionRecord{}, fmtInvalid("empty summary")
 	}
-	record := CompactionRecord{AttemptID: reply.attemptID, ThroughID: path[through].ID, Summary: summary, BoundaryNotice: DefaultCompactionBoundaryNotice, ModelID: summaryModelID, ModelRevision: request.ModelRevision, Options: request.Options, InputTokens: inputTokens, Usage: reply.Usage, Instructions: instructions}
+	record := CompactionRecord{HistoryEndNotice: s.config.Compaction.historyEndNotice(), FinishReason: reply.Message.FinishReason, AttemptID: reply.attemptID, ThroughID: path[through].ID, Summary: summary, BoundaryNotice: DefaultCompactionBoundaryNotice, ModelID: summaryModelID, ModelRevision: request.ModelRevision, Options: request.Options, InputTokens: inputTokens, Usage: reply.Usage, Instructions: instructions}
+	if record.FinishReason == FinishLength {
+		record.BoundaryNotice = truncatedSummaryBoundary
+	}
 	return record, nil
 }
 
@@ -264,8 +272,32 @@ func contextGroups(messages []Message) []messageGroup {
 	var groups []messageGroup
 	for i := 0; i < len(messages); {
 		end := i + 1 + len(messages[i].ToolCalls())
+		// Never retain a synthetic closing marker on its own.
+		if end < len(messages) && messages[end].ContextKind == historyEndKind && messages[end].Role == RoleUser {
+			end++
+		}
 		groups = append(groups, messageGroup{i, end})
 		i = end
 	}
 	return groups
+}
+
+func (s *Session) recentStart(ctx context.Context, normalModel Model, messages []Message, groups []messageGroup, keepTokens int) (int, error) {
+	keepStart := len(messages)
+	for i := len(groups) - 1; i >= 0; i-- {
+		keepStart = groups[i].start
+		request := Request{ModelID: normalModel.Spec().ID, ModelRevision: normalModel.Spec().Revision, Messages: messages[keepStart:], MaxOutputTokens: outputReservation(s.config.Budget.OutputTokens, normalModel.Spec())}
+		request, err := projectRequest(ctx, normalModel, request)
+		if err != nil {
+			return 0, err
+		}
+		count, err := estimate(ctx, normalModel, request)
+		if err != nil {
+			return 0, err
+		}
+		if count >= keepTokens {
+			break
+		}
+	}
+	return keepStart, nil
 }

@@ -2,20 +2,23 @@ package astral
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
 // Context is the effective request plus provenance in the active branch. Its
 // messages contain only the active window and its provenance.
 type Context struct {
-	anchor          *contextUsageAnchor
-	facts           *requestFacts
-	HeadID          string         `json:"head_id"`
-	ConfigurationID string         `json:"configuration_id"`
-	Selection       ModelSelection `json:"selection"`
-	Request         Request        `json:"request"`
-	Sources         []string       `json:"sources"`
-	EstimatedInput  int            `json:"estimated_input"`
+	hasOmittedTools   bool
+	reminderThreshold float64
+	anchor            *contextUsageAnchor
+	facts             *requestFacts
+	HeadID            string         `json:"head_id"`
+	ConfigurationID   string         `json:"configuration_id"`
+	Selection         ModelSelection `json:"selection"`
+	Request           Request        `json:"request"`
+	Sources           []string       `json:"sources"`
+	EstimatedInput    int            `json:"estimated_input"`
 }
 
 // ReadContext returns the bounded active history projection without resolving a
@@ -23,6 +26,10 @@ type Context struct {
 // inspect history or construct an independent model request after a connection
 // has been removed. No complete rollout is read into memory.
 func (s *Session) ReadContext(ctx context.Context) (Context, error) {
+	return s.readContext(ctx, true)
+}
+
+func (s *Session) readContext(ctx context.Context, reminders bool) (Context, error) {
 	if err := ctx.Err(); err != nil {
 		return Context{}, err
 	}
@@ -35,19 +42,30 @@ func (s *Session) ReadContext(ctx context.Context) (Context, error) {
 	// projection copies its public result outside the session lock.
 	path := append([]Entry(nil), s.pathLocked()...)
 	s.mu.Unlock()
-	return project(path)
+	view, err := projectPath(path, true, reminders)
+	if err != nil {
+		return Context{}, err
+	}
+	return cloneContext(view), nil
 }
 
 // InspectContext prepares and estimates the current model's view without
 // invoking it. ReadContext is the model-independent history API.
 func (s *Session) InspectContext(ctx context.Context) (Context, error) {
-	view, err := s.ReadContext(ctx)
+	policy, err := s.handoffPolicy(ctx)
+	if err != nil {
+		return Context{}, err
+	}
+	view, err := s.readContext(ctx, policy != nil)
 	if err != nil {
 		return Context{}, err
 	}
 	model, err := s.resolveModel(ctx, view.Selection)
 	if err != nil {
 		return Context{}, err
+	}
+	if policy != nil {
+		view.Request.Tools = append(view.Request.Tools, handoffDefinition(policy.ToolDescription))
 	}
 	view.Request.Options = resolvedOptions(model)
 	view, err = s.measureContext(ctx, model, view)
@@ -74,17 +92,17 @@ func project(path []Entry) (Context, error) {
 // headers are new, but message/configuration payloads still belong to immutable
 // entries. External callbacks and public results must receive owned copies.
 func projectBorrowed(path []Entry) (Context, error) {
-	return projectPath(path, true)
+	return projectPath(path, true, true)
 }
 
 // projectPrepared rebuilds Session-owned history whose effective bodies were
 // validated on load or admission, plus validated input/collector messages and a
 // text-only compaction summary. Timeline and protocol checks still run.
 func projectPrepared(path []Entry) (Context, error) {
-	return projectPath(path, false)
+	return projectPath(path, false, true)
 }
 
-func projectPath(path []Entry, validate bool) (Context, error) {
+func projectPath(path []Entry, validate, reminders bool) (Context, error) {
 	configuration, configurationID, err := effectiveConfiguration(path)
 	if err != nil {
 		return Context{}, err
@@ -115,7 +133,17 @@ func projectPath(path []Entry, validate bool) (Context, error) {
 	results := map[string]Entry{}
 	assistants := map[string]Entry{}
 	controls := map[string]bool{}
+	var omitted map[string]string
 	for _, e := range visible {
+		if e.Kind == EntryCompaction && e.Compaction.OmittedToolBatchID != "" {
+			if omitted == nil {
+				omitted = make(map[string]string)
+			}
+			omitted[e.Compaction.OmittedToolBatchID] = e.Compaction.ToolBatchOverflowNotice
+		}
+		if e.Kind == EntryCompaction && e.Compaction.HandoffID != "" {
+			controls[e.Compaction.HandoffID] = true
+		}
 		if e.Kind == EntryMessage && e.Message.Role == RoleAssistant {
 			assistants[e.ID] = e
 		}
@@ -160,6 +188,7 @@ func projectPath(path []Entry, validate bool) (Context, error) {
 		view.Request.Messages = append(view.Request.Messages, message)
 		view.Sources = append(view.Sources, id)
 	}
+	afterCheckpoint := checkpoint == nil
 	for _, e := range visible {
 		switch e.Kind {
 		case EntryMessage:
@@ -170,19 +199,40 @@ func projectPath(path []Entry, validate bool) (Context, error) {
 				return Context{}, fmt.Errorf("%w: tool messages require a tool result entry", ErrCorrupt)
 			}
 			add(*e.Message, e.ID)
-			for _, call := range e.Message.ToolCalls() {
+			for i, call := range e.Message.ToolCalls() {
 				result, ok := results[resultKey(e.ID, call.ID)]
 				if !ok {
 					return Context{}, fmt.Errorf("%w: %s", ErrIncompleteBatch, call.ID)
 				}
 				r := result.Tool.Result
+				if notice, ok := omitted[e.ID]; ok {
+					view.hasOmittedTools = true
+					add(omittedToolMessage(call, r, notice, i == 0), result.ID)
+					continue
+				}
 				content := r.Content
 				if len(content) == 0 {
 					content = Text("")
 				}
 				add(Message{Role: RoleTool, Content: content, ToolCallID: call.ID, Name: call.Name, IsError: r.IsError}, result.ID)
 			}
+		case EntryCompaction:
+			afterCheckpoint = e.ID == checkpoint.ID
+			// The latest checkpoint follows all retained entries and precedes
+			// every newly admitted context, including concurrent observations.
+			if afterCheckpoint && e.Compaction.HistoryEndNotice != "" && view.Sources[len(view.Sources)-1] != e.ID {
+				add(Message{Role: RoleUser, ContextKind: historyEndKind, Content: Text(e.Compaction.HistoryEndNotice)}, e.ID)
+			}
 		case EntryContext:
+			if e.Message.ContextKind == HandoffReminderKind {
+				if !reminders || !afterCheckpoint {
+					continue
+				}
+				var meta reminderMetadata
+				if json.Unmarshal(e.Message.Metadata, &meta) == nil {
+					view.reminderThreshold = max(view.reminderThreshold, meta.Threshold)
+				}
+			}
 			add(*e.Message, e.ID)
 		}
 	}

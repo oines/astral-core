@@ -174,6 +174,14 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 	if ctx.Err() != nil {
 		return a.commitToolResult(ctx, inv, toolFailure("cancelled", "Cancelled before tool execution.", OutcomeNotExecuted), false)
 	}
+	// There is no external effect to dispatch or reconcile. The checkpoint
+	// and next request are committed together by prepareCandidate.
+	if nativeHandoff(definition) {
+		if _, argErr := readHandoff(inv.Call); argErr != nil {
+			return a.commitToolResult(ctx, inv, toolFailure("invalid_arguments", argErr.Error(), OutcomeNotExecuted), false)
+		}
+		return a.commitToolResult(ctx, inv, ToolResult{Content: Text("Handoff staged. If you see this receipt, the context was not replaced.")}, false)
+	}
 	if err = a.commitTool(ctx, EntryToolStarted, inv, nil, nil, false); err != nil {
 		return ToolResult{}, err
 	}

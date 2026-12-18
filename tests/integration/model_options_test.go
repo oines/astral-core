@@ -236,9 +236,9 @@ func TestIndependentCompactionUsesResolvedDefaultsAndExplicitOverrides(t *testin
 	}
 }
 
-func TestDefaultCompactionKeepsOptionsIndependentFromGeneration(t *testing.T) {
+func TestCompactionInheritsOnlyReasoningUnlessOverridden(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
-		t.Run(map[bool]string{false: "API defaults", true: "explicit compaction overrides"}[explicit], func(t *testing.T) {
+		t.Run(map[bool]string{false: "inherit reasoning", true: "explicit compaction overrides"}[explicit], func(t *testing.T) {
 			want := astral.GenerationOptions{}
 			if explicit {
 				want.Reasoning.Effort = "summary-only"
@@ -258,6 +258,9 @@ func TestDefaultCompactionKeepsOptionsIndependentFromGeneration(t *testing.T) {
 			config := testConfig(m, memory.New())
 			config.Options = astral.GenerationOptions{Reasoning: astral.ReasoningOptions{Effort: "normal-only"}, ToolChoice: astral.ToolChoice{Mode: "required"}, ResponseFormat: &astral.ResponseFormat{Type: "json_object"}}
 			config.Compaction = astral.CompactionPolicy{KeepRecentTokens: 1, SystemPrompt: "summary prompt", Options: want}
+			if !explicit {
+				want.Reasoning = config.Options.Reasoning
+			}
 			config.ResolveModel = func(context.Context, astral.ModelSelection) (astral.ResolvedModel, error) {
 				t.Fatal("default compaction re-resolved its already selected target")
 				return astral.ResolvedModel{}, nil

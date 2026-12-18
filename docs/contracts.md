@@ -43,13 +43,29 @@ CollectContext 接收 SessionID、Reason、CompactionID 和 Context 视图，返
 
 手动 Compact 复用准备流程，可应用选中的被动 Context，但不消费驱动输入、不生成普通回答。摘要请求独立校验预算，按完整消息/工具批次选择旧历史，沿用普通请求的对话顺序，保留原生消息、多模态内容和工具调用关系；同批工具结果按调用声明顺序紧随 assistant 调用，不额外附加内部历史 ID 或执行记录清单。仅摘要请求超预算时可缩短工具文本的副本；原始历史不变。只有有效非空文本摘要可提交。
 
-默认摘要使用 Goal、Constraints & Preferences、Progress（Done / In Progress / Blocked）、Key Decisions、Next Steps、Critical Context 结构。已有摘要作为首条源消息参与下一次压缩；更新指令要求保留仍有效的目标与约束，合并新进展和决策，更新完成状态、阻塞与下一步，并保留准确路径、标识符和错误信息。模型只生成交接摘要，不继续执行源对话中的任务，也不能把未经确认的操作写成已完成。自定义 Compaction.SystemPrompt 可覆盖默认格式。
+默认摘要依次覆盖目标与约束、当前状态、下一步、决策及依据、已完成工作和补充信息。已有摘要作为首条源消息参与下一次压缩；更新指令要求保留仍有效的目标与约束，合并新进展和决策，更新完成状态、阻塞与下一步，并保留准确路径、标识符和错误信息。模型只生成交接摘要，不继续执行源对话中的任务，也不能把未经确认的操作写成已完成。自定义 Compaction.SystemPrompt 可覆盖默认格式。
 
 MaxContextBytes 默认 32 MiB、最小 4096，约束实际 Request；历史工作窗口有约两倍字节保护上限。输入优先采用有效普通生成实报 InputTokens + OutputTokens，并增量估算其后新增内容；InputTokens 已包含缓存，缓存分项不另加。Usage.Available 仅表示存在用量报告；适配器确认提供商遗漏输入或输出计数时，分别设置 InputMissing / OutputMissing（JSON 为 input_missing / output_missing，false 省略）。两个缺失标记默认 false，保持旧记录和现有调用方的语义；单项明确报告为零不表示缺失。不完整用量仍保存于消息与 Attempt 供审计，只有 Available 且两个缺失标记均为 false 的用量可充当基线。最新回复不完整时继续查找更早的完整基线，并将它之后的消息纳入尾段估算。Core 比较成功生成记录的完整 ModelSpec 和已准备请求中覆盖原回复的前缀指纹。指纹包含系统提示、消息、工具、ToolChoice、ResponseFormat 与 ProviderOptions，忽略输出上限、Reasoning、Temperature、TopP、Stop、Seed、FrequencyPenalty 和 PresencePenalty。因此单独调整解码参数可沿用实报。模型规格或输入不匹配时回退为完整内容估算；升级前生成的指纹也走同一比较，下一次成功生成会记录新的指纹。冻结 Attempt 的完整请求指纹仍包含全部参数。未报告、不完整、全零和失败用量不充当基线。估算器必须非负，并支持完整请求、空请求与不带 System/Tools/Options 的部分消息尾段。
 
 摘要仅在普通模型与摘要模型规格相同、普通请求准备后的选中历史未转换、基线覆盖前缀指纹有效时复用真实用量。基线从选中历史内寻找，不引用保留尾段的较新回复。完整预算为真实 InputTokens + OutputTokens、基线之后所有实际选入摘要的消息估算、完整的新摘要提示词/选项/指令开销；旧请求固定开销保守保留，不做粗估减法。旁观消息即使长期没有普通生成也持续计入增量。摘要准备或工具文本缩短改变覆盖前缀时回退为完整内容估算。摘要输入、摘要输出、独立输入上限、协议和字节预算仍全部检查；摘要成功后重新检查摘要、保留历史及待加入输入的完整候选，旧基线失效，摘要 usage 不成为新窗口基线。
 
-默认压缩条件为 Input > ContextWindow - 16384，近期保留目标 20000，摘要输出 min(floor(0.8 × ReserveTokens), 摘要模型最大输出)。按 ModelBudgets 可覆盖普通模型的 ReserveTokens / KeepRecentTokens。普通输出 min(期望输出或模型最大输出, ContextWindow - Input - 4096)，可用输出不足 1 时拒绝发送。SafetyMargin 只预留输出空间，不叠加到压缩阈值或独立的 MaxInputTokens 上；摘要仍独立检查完整请求与输出预算。单个工具结果明确超出字节或 Token 预算时保存有界的交付失败结果与真实 Outcome；若后选模型不可用或配置错误，保留已完成工具输出，由下一请求准备报告模型错误。聚合压力在准备阶段处理，不改写成功工具的执行事实。
+默认压缩条件为 Input > ContextWindow - ReserveTokens 或完整候选超预算。未设置时 ReserveTokens 取 min(floor(ContextWindow × 0.15), 32768)。近期保留目标 20000。先估算完整原生摘要请求，再取模型最大输出、显式 Compaction.OutputTokens（如有）和 ContextWindow - 摘要输入 - SafetyMargin 的最小值作为输出上限。按 ModelBudgets 可覆盖普通模型的 ReserveTokens / KeepRecentTokens。普通输出 min(期望输出或模型最大输出, ContextWindow - Input - 4096)，可用输出不足 1 时拒绝发送。SafetyMargin 只预留输出空间，不叠加到压缩阈值或独立的 MaxInputTokens 上；摘要仍独立检查完整请求与输出预算。单个工具结果明确超出字节或 Token 预算时保存有界的交付失败结果与真实 Outcome；若后选模型不可用或配置错误，保留已完成工具输出，由下一请求准备报告模型错误。聚合压力在准备阶段处理，不改写成功工具的执行事实。
+
+摘要因 `length` 停止时，只有流和消息校验通过、无工具调用、包含非空可见正文且其余内容仅为推理的回复可用。只提取正文，记录原始 `FinishReason` 和用量，并紧接摘要插入截断提示。推理、空白或取消不能单独替换历史。完整候选通过最终检查后才提交。
+
+若自动或手动压缩后仍超预算，并且最新保留的 Assistant 批次包含多个可并行工具，Core 只尝试一次整批省略结果正文。各结果仍按调用顺序配对，交付错误含实际执行状态和已有产物引用。首项另附公共提示，Host 可通过 `Compaction.ToolBatchOverflowNotice` 替换。仅复查通过才在同一笔提交中保存 `OmittedToolBatchID` 和实际文案。重开、重放和 Fork 按所选分支仍可见的所有标记重建。原始结果不变，不执行第二次工具或摘要调用。
+
+每次自动压缩、手动压缩或主动交接只要保留了近期原文，就在最后一个完整消息或工具批次后投影一条 RoleUser 的 `compaction.history_end`，标明新上下文从此开始。该消息早于新到的被动上下文、环境和驱动输入。Host 可用 `Compaction.HistoryEndNotice` 替换文本。实际采用的提示随检查点保存，旧检查点没有这个字段时不补写。连续压缩不会把之前的结束标识再带入下一段保留原文。
+
+## 主动交接与上下文提醒
+
+`Compaction.Handoff` 默认为 nil。`&HandoffPolicy{}` 启用内置的独占工具和一次 80% 提醒。Host 可提供 `ResolveHandoff(ctx)` 动态返回当前策略，优先于静态值。新生成和 InspectContext 使用最新策略，冻结请求、重试与已发起的工具调用沿用其原始声明。启用时 Host 不能同时注册同名工具。关闭后新生成不暴露工具、交接指令和历史提醒，不移除已提交的摘要。ReadContext 保留重建已冻结请求所需的历史投影。
+
+`handoff({summary, keep_recent})` 只允许完整的独占调用和可选推理块。参数与授权仍经工具管线校验。summary 为非空文本，keep_recent 默认为 true，按正常保留预算选取完整消息和工具批次。false 省略交接前的原文。该调用只准备本地交接，无外部工具副作用。下一次请求按摘要、边界提示、保留原文、待投递上下文、最新环境和驱动输入的顺序构建，在同一 Run 中复查并原子采用。模型看不到已采用的调用参数和准备回执。无需独立摘要调用，交接不结束 Run。取消或准备失败保留原窗口，新 Run 不自动套用旧回执。
+
+Host 可以替换 `ToolDescription` 和 `BoundaryNotice`。每个 `Reminders` 元素指定 `Threshold`（大于 0 且不超过 1）和非空 `Prompt`。nil 使用默认提醒，空数组不提醒。阈值以普通生成的压缩触发线为分母，提示可使用 `{{used_tokens}}`、`{{context_window}}`、`{{usage_percent}}`（占完整窗口的百分比）、`{{remaining_tokens}}`、`{{compaction_threshold}}` 和 `{{tokens_until_compaction}}`。
+
+完整普通候选优先检查自动压缩。一次仅在环境之后、整组驱动输入之前追加已跨过的最高新档，作为 RoleUser 的被动 EntryContext，ContextKind 为 `handoff.reminder`。提醒本身计入最终预算。Metadata 记录已提交阈值，按分支恢复，旧提醒不进入摘要或下一周期的近期原文。用户正文中的同名标签无特殊含义。阈值提醒不启动 Run 或额外请求。
 
 ## 模型协议、重试与审计
 
@@ -84,7 +100,7 @@ ModelRequestRecoverer 仅处理 Provider 明确拒绝的回放数据。最多一
 
 ModelAttempt 独立于历史树，归属于 Session。RequestInput 固定 RolloutID、HeadID、ConfigurationID、ModelSpec、无密钥目标 Snapshot、消息下标选择和 JSON 结构差异，并保存重建结果的语义摘要。它引用历史正文，不保存每轮完整 Request。ReadContext/RebuildRequest 只加载所选祖先链上的有效窗口，不执行准备回调、环境采集、估算或模型 I/O；重建必须验证配置引用和内容摘要。
 
-首个普通 Attempt 与选中的输入、环境、摘要采用、消费队列记录原子提交。成功回复与 Attempt 完成原子提交：正文仅保存于 EntryMessage，Outcome.EntryID 指向该节点，Outcome.Reply 为空。失败或尚未采用的摘要输出保留在 Outcome.Reply；摘要采用与 Compaction 节点原子提交并清除临时正文。审计保存失败阻止依赖动作，不把 Store 错误当作模型暂时错误。仅完整、校验通过的 Stop / ToolCalls 回复进入对话；Generation 自带 AttemptID、ConfigurationID、冻结 ModelSpec 和覆盖上下文指纹，不依赖父 Session 的审计记录。指纹不含动态输出上限。失败、取消、Length 片段既不合并到成功回复，也不触发工具。
+首个普通 Attempt 与选中的输入、环境、摘要采用、消费队列记录原子提交。成功回复与 Attempt 完成原子提交：正文仅保存于 EntryMessage，Outcome.EntryID 指向该节点，Outcome.Reply 为空。失败或尚未采用的摘要输出保留在 Outcome.Reply；摘要采用与 Compaction 节点原子提交并清除临时正文。审计保存失败阻止依赖动作，不把 Store 错误当作模型暂时错误。普通生成中仅完整、校验通过的 Stop / ToolCalls 回复进入对话；Generation 自带 AttemptID、ConfigurationID、冻结 ModelSpec 和覆盖上下文指纹，不依赖父 Session 的审计记录。指纹不含动态输出上限。普通生成中的失败、取消、Length 片段既不合并到成功回复，也不触发工具。
 
 RuntimeState.CurrentAttemptID 固定尚未确认回复的普通生成。进程崩溃后显式 Continue 将无终态的旧尝试标为 interrupted，创建 RetryOf 关联的新 Attempt，通过 RestoreModel 还原同一目标并重建同一冻结输入；期间到达的输入仍留在队列。远端执行结果可能未知，不承诺外部请求恰好一次。明确取消或正常失败的 Run 会清除此指针，后续激活重新准备。已确认的助手/工具结果不重复执行。
 
@@ -92,7 +108,7 @@ Message.Content 是唯一有序内容来源，按原始顺序包含 Reasoning、
 
 text_delta / reasoning_delta / tool_call_delta 的 content_index 必须引用最终 Content 数组中的对应类型，ToolCallID 也必须匹配。每次尝试独立校验，SDK 不从增量拼接完整回复。工具只在完整回复已确认后派发。
 
-Request.Options 保留未指定与显式零值/false 的差别，Reasoning.Effort 使用 Provider 原生值。Core 校验结构，Models 验证协议能力。Compaction.Options 独立于普通生成。默认复用当前模型时，摘要只使用 Compaction.Options，不继承普通请求的 reasoning、tool_choice 或 response_format；指定独立 Compaction.ModelID 时，通过该模型的 ResolveModel 合并其默认值与 Compaction.Options，并使用最终解析参数。SelectModel 不截断已经冻结的请求；准备与 compact 期间明确返回 ErrBusy；下一请求解析新选择。
+Request.Options 保留未指定与显式零值/false 的差别，Reasoning.Effort 使用 Provider 原生值。Core 校验结构，Models 验证协议能力。默认复用当前模型时，摘要采用 Compaction.Options，其中未指定的 Reasoning 继承当前模型解析后的推理设置，包括显式关闭、档位或预算。普通生成的 tool_choice 和 response_format 不随之继承。指定独立 Compaction.ModelID 时，通过该模型的 ResolveModel 合并其默认值与 Compaction.Options，并使用最终解析参数。SelectModel 不截断已经冻结的请求；准备与 compact 期间明确返回 ErrBusy；下一请求解析新选择。
 
 ## 工具事实、审批与控制
 

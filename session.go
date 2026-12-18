@@ -2,6 +2,7 @@ package astral
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,9 +160,6 @@ func configureSession(config Config, id string) (*Session, error) {
 	if config.Budget.SafetyMargin == 0 {
 		config.Budget.SafetyMargin = 4096
 	}
-	if config.Compaction.ReserveTokens == 0 {
-		config.Compaction.ReserveTokens = 16384
-	}
 	if config.Compaction.KeepRecentTokens == 0 {
 		config.Compaction.KeepRecentTokens = 20000
 	}
@@ -177,6 +175,11 @@ func configureSession(config Config, id string) (*Session, error) {
 		}
 	}
 	config.Compaction.ModelBudgets = clone(config.Compaction.ModelBudgets)
+	if config.Compaction.Handoff != nil {
+		policy := *config.Compaction.Handoff
+		policy.Reminders = slices.Clone(policy.Reminders)
+		config.Compaction.Handoff = &policy
+	}
 	var err error
 	config.Selection, err = copyJSON(config.Selection)
 	if err != nil {
@@ -202,7 +205,7 @@ func configureSession(config Config, id string) (*Session, error) {
 			cancel()
 			return nil, err
 		}
-		if definition.Name == "" || strings.TrimSpace(definition.Name) != definition.Name {
+		if nativeHandoff(definition) || definition.Name == "" || strings.TrimSpace(definition.Name) != definition.Name {
 			cancel()
 			return nil, fmtInvalid("invalid tool name")
 		}

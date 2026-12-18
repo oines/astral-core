@@ -100,16 +100,21 @@ type InputClear struct {
 }
 
 type CompactionRecord struct {
-	AttemptID      string            `json:"attempt_id,omitempty"`
-	ThroughID      string            `json:"through_id"`
-	Summary        string            `json:"summary"`
-	BoundaryNotice string            `json:"boundary_notice,omitempty"`
-	ModelID        string            `json:"model_id"`
-	ModelRevision  string            `json:"model_revision,omitempty"`
-	Options        GenerationOptions `json:"options,omitempty"`
-	InputTokens    int               `json:"input_tokens"`
-	Usage          Usage             `json:"usage,omitempty"`
-	Instructions   string            `json:"instructions,omitempty"`
+	HistoryEndNotice        string            `json:"history_end_notice,omitempty"`
+	FinishReason            FinishReason      `json:"finish_reason,omitempty"`
+	HandoffID               string            `json:"handoff_id,omitempty"`
+	OmittedToolBatchID      string            `json:"omitted_tool_batch_id,omitempty"`
+	ToolBatchOverflowNotice string            `json:"tool_batch_overflow_notice,omitempty"`
+	AttemptID               string            `json:"attempt_id,omitempty"`
+	ThroughID               string            `json:"through_id"`
+	Summary                 string            `json:"summary"`
+	BoundaryNotice          string            `json:"boundary_notice,omitempty"`
+	ModelID                 string            `json:"model_id"`
+	ModelRevision           string            `json:"model_revision,omitempty"`
+	Options                 GenerationOptions `json:"options,omitempty"`
+	InputTokens             int               `json:"input_tokens"`
+	Usage                   Usage             `json:"usage,omitempty"`
+	Instructions            string            `json:"instructions,omitempty"`
 }
 
 type RunRecord struct {
@@ -124,6 +129,7 @@ type RunRecord struct {
 // ContextDigest fingerprints the input-affecting fields of its frozen request
 // plus the reply, for reusing provider-reported usage in later budgets.
 type GenerationRecord struct {
+	Handoff         bool      `json:"handoff,omitempty"`
 	AttemptID       string    `json:"attempt_id"`
 	ConfigurationID string    `json:"configuration_id"`
 	ContextDigest   string    `json:"context_digest"`

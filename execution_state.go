@@ -124,6 +124,9 @@ func (s *Session) controlEndLocked(last *Entry) *RunEnd {
 func (s *Session) batchTools() []ToolDefinition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if entry := s.lastMessageLocked(); entry != nil && entry.Generation != nil && entry.Generation.Handoff {
+		return []ToolDefinition{handoffDefinition("")}
+	}
 	if i, ok := s.windowIndex[s.state.Branch.BatchConfigurationID]; ok && s.window[i].Configuration != nil {
 		if tools := s.window[i].Configuration.Tools; tools != nil {
 			return tools

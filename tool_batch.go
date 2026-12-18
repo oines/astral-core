@@ -14,7 +14,7 @@ func validateToolBatch(message Message, definitions []ToolDefinition) error {
 		if (d.Exclusive || d.MayEndRun) && len(calls) != 1 {
 			return fmtInvalid("tool %q requires an exclusive batch", call.Name)
 		}
-		if d.MayEndRun {
+		if d.MayEndRun || nativeHandoff(d) {
 			for _, part := range message.Content {
 				if part.Type != "tool_call" && part.Type != "reasoning" {
 					return fmtInvalid("tool %q permits only its call and reasoning", call.Name)

@@ -113,8 +113,18 @@ type BudgetPolicy struct {
 }
 
 type CompactionPolicy struct {
+	// Handoff enables the native handoff tool and its context reminders.
+	// ResolveHandoff, if set, selects the policy at each new request boundary.
+	Handoff        *HandoffPolicy
+	ResolveHandoff func(context.Context) (*HandoffPolicy, error)
+	// ToolBatchOverflowNotice replaces the neutral guidance shown once for an
+	// omitted parallel batch. The exact text is frozen in the compaction record.
+	ToolBatchOverflowNotice string
+	// HistoryEndNotice separates retained history from new context and input.
+	// A blank value selects the SDK default for both compaction and handoff.
+	HistoryEndNotice string
 	// ReserveTokens triggers compaction when input exceeds window minus reserve.
-	// Defaults follow Pi: 16384 reserved, 20000 recent, 80% reserve for summary.
+	// Defaults to 15% of the active window, capped at 32,768.
 	ReserveTokens int
 	// ModelBudgets optionally override reserve/retention by normal model ID.
 	ModelBudgets     map[string]CompactionBudget
@@ -126,7 +136,7 @@ type CompactionPolicy struct {
 	// Options is independent of normal generation (for example, a required
 	// tool choice or structured reply format must not constrain the summary).
 	// With ModelID, these overrides are merged by ResolveModel with that
-	// independent model's defaults. Otherwise only these options are used.
+	// independent model's defaults. Otherwise unset reasoning is inherited.
 	Options GenerationOptions
 }
 
@@ -144,6 +154,11 @@ func (s *Session) compactionBudget(model Model) CompactionBudget {
 		if override.KeepRecentTokens > 0 {
 			b.KeepRecentTokens = override.KeepRecentTokens
 		}
+	}
+	if b.ReserveTokens == 0 {
+		window := model.Spec().ContextWindow
+		// Split the product so even very large configured windows cannot overflow.
+		b.ReserveTokens = min(32768, window/100*15+window%100*15/100)
 	}
 	return b
 }

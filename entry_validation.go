@@ -73,7 +73,7 @@ func validateEnvelope(e Entry) error {
 			}
 		}
 	case EntryCompaction:
-		valid = e.Compaction != nil && e.Compaction.ThroughID != "" && e.Compaction.Summary != "" && utf8.ValidString(e.Compaction.BoundaryNotice) && e.Compaction.Options.Validate() == nil
+		valid = e.Compaction != nil && e.Compaction.ThroughID != "" && e.Compaction.Summary != "" && utf8.ValidString(e.Compaction.BoundaryNotice) && utf8.ValidString(e.Compaction.HistoryEndNotice) && e.Compaction.Options.Validate() == nil
 	case EntryRun:
 		valid = e.Run != nil && e.Run.ID != "" && (e.Run.Status == "started" || e.Run.Status == "completed" || e.Run.Status == "failed" || e.Run.Status == "cancelled")
 	}
