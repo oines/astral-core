@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -138,7 +138,10 @@ func TestControlBatchValidationPrecedesEveryToolEffect(t *testing.T) {
 					effects.Add(1)
 					return astral.ToolExecution{EndRun: &astral.RunEnd{}}, nil
 				})
-				work := echoTool(&effects)
+				work := hostTargetTool{Tool: echoTool(&effects), target: func() json.RawMessage {
+					t.Error("an invalid batch reached target binding")
+					return nil
+				}}
 				decl := work.Definition()
 				exclusive := astral.ToolFunc{Spec: decl, Run: func(context.Context, astral.Invocation, func(astral.ToolProgress)) (astral.ToolExecution, error) {
 					effects.Add(1)
@@ -162,8 +165,11 @@ func TestControlBatchValidationPrecedesEveryToolEffect(t *testing.T) {
 					}
 					reply.Message.Content = append(reply.Message.Content, part)
 				}
-				m := model(func(context.Context, int, astral.Request, func(astral.ModelEvent)) (astral.Reply, error) {
-					return reply, nil
+				m := model(func(_ context.Context, n int, _ astral.Request, _ func(astral.ModelEvent)) (astral.Reply, error) {
+					if n == 1 {
+						return reply, nil
+					}
+					return answer("corrected"), nil
 				})
 				e, s := controlEndpoint(t, store, astral.Config{Model: m, Tools: []astral.Tool{stop, work, exclusive},
 					BeforeToolCall: func(context.Context, astral.ToolContext) (astral.ToolDecision, error) {
@@ -174,14 +180,30 @@ func TestControlBatchValidationPrecedesEveryToolEffect(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = wait(t, run); !errors.Is(err, astral.ErrInvalid) || effects.Load() != 0 || before.Load() != 0 {
-					t.Fatalf("invalid batch had effects: err=%v effects=%d before=%d", err, effects.Load(), before.Load())
+				result := waitOK(t, run)
+				reqs, saved, expected := m.observed(), toolResults(s), reply.Message.ToolCalls()
+				if result.EndReason != "" || effects.Load() != 0 || before.Load() != 0 || len(reqs) != 2 || len(saved) != len(expected) {
+					t.Fatalf("invalid batch: effects=%d approvals=%d requests=%d results=%d", effects.Load(), before.Load(), len(reqs), len(saved))
 				}
-				if s != nil {
-					for _, entry := range entries(s) {
-						if entry.Kind == astral.EntryMessage && entry.Message.Role == astral.RoleAssistant && !entry.Message.Failed() {
-							t.Fatal("invalid reply committed as a valid assistant")
-						}
+				for i, call := range expected {
+					r := saved[i]
+					if r.Code != "invalid_tool_batch" || !r.IsError || r.Outcome != astral.OutcomeNotExecuted || r.Terminate {
+						t.Fatalf("incorrect rejection: %+v", r)
+					}
+					msg := reqs[1].Messages[len(reqs[1].Messages)-len(expected)+i]
+					if msg.Role != astral.RoleTool || !msg.IsError || msg.ToolCallID != call.ID || msg.Name != call.Name || msg.Content[0].Text != r.Content[0].Text {
+						t.Fatalf("rejection not paired with %s: %+v", call.ID, msg)
+					}
+					if !strings.Contains(msg.Content[0].Text, "No tools ran.") || msg.Content[0].Text != saved[0].Content[0].Text {
+						t.Fatalf("unhelpful message: %s", msg.Content[0].Text)
+					}
+				}
+				if kind == "exclusive" && saved[0].Content[0].Text != "Tool \"exclusive\" must be called alone.\nNo tools ran." {
+					t.Fatal(saved[0].Content[0].Text)
+				}
+				for _, attempt := range allAttempts(t, s) {
+					if attempt.RunID != result.RunID || attempt.Outcome.Status != "completed" {
+						t.Fatal("rejected tool batch was treated as a model failure")
 					}
 				}
 			})

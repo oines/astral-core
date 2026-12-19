@@ -170,6 +170,8 @@ config.CollectContext = func(ctx context.Context, boundary core.ContextBoundary)
 
 `TargetedTool.Bind` 产生 Host 私有的 `Invocation.Binding`，Core 在执行前保存并在恢复时复用。切换 Computer 不改变已绑定调用、旧进程或历史文件的目标。
 
+工具需要在返回后向原会话投递消息时，在 `Execute` 里取出 `session, ok := core.ToolSessionFromContext(ctx)`。后台任务只保留这个句柄，另用自己的 Context。用 `InjectContext` 追加背景信息，用 `Steer` 或 `FollowUp` 排队，需要激活时再显式调用 `Continue`。详见[工具向原会话投递输入](docs/contracts.md#工具向原会话投递输入)。标准工具的 `exec_command` 可以设置 `wake_on_exit: true`，让模型在等待长命令时结束当前回合。
+
 工具依次记录 prepared、authorized、started、completed 和结果。已 started 但无法确认结果的操作必须由 Host 核对；Core 不重做可能有副作用的操作。审批决定、已完成的结果和未知效果记录可跨重启恢复。
 
 声明 `MayEndRun` 的工具可以返回 `EndRun`，在同一提交中记录控制事实与 Run 完成。它不产生普通 ToolResult，模型投影省略完整控制 Assistant。Core 随后为已经排队的独立输入启动新的 Run；错误或取消不会触发这一步。Host 的 `no_reply` 示例见 [endrun](examples/endrun/main.go)。

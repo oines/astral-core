@@ -149,3 +149,50 @@ func TestCloseDuringProcessStartupStillReapsIt(t *testing.T) {
 		t.Fatal("racing startup not terminated")
 	}
 }
+
+func TestRetireFinishedTerminalWithoutBackendTermination(t *testing.T) {
+	ctx := context.Background()
+	newProcess := func() *controlledProcess {
+		return &controlledProcess{output: io.NopCloser(strings.NewReader("ok")), done: make(chan struct{})}
+	}
+	backend := &controlledBackend{}
+	set, err := New(backend, Options{MaxProcesses: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started []*controlledProcess
+	for range 2 {
+		process := newProcess()
+		backend.process = process
+		terminal, err := set.start(ctx, commandInvocation(), ProcessRequest{Command: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.releaseInteraction(terminal)
+		process.once.Do(func() { close(process.done) })
+		set.workers.Wait()
+		started = append(started, process)
+	}
+	if err := set.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, process := range started {
+		if process.terminated.Load() != 0 {
+			t.Fatal("retiring an uncollected result terminated an already-reaped process")
+		}
+	}
+}
+
+func TestWakeRequiresToolSessionBeforeSpawn(t *testing.T) {
+	backend := &controlledBackend{}
+	set, err := New(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Close(context.Background())
+	inv := commandInvocation()
+	inv.Call.Arguments = []byte(`{"cmd":"test","wake_on_exit":true}`)
+	if _, err := execTool(set).Execute(context.Background(), inv, nil); err == nil || backend.calls.Load() != 0 {
+		t.Fatalf("unexpected wake without a session: %v, %d starts", err, backend.calls.Load())
+	}
+}

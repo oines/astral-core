@@ -14,6 +14,7 @@ import (
 )
 
 type CommandRequest struct {
+	WakeOnExit      bool   `json:"wake_on_exit,omitempty"`
 	Command         string `json:"cmd"`
 	Workdir         string `json:"workdir,omitempty"`
 	Shell           string `json:"shell,omitempty"`
@@ -67,6 +68,10 @@ func (t backendTool) execCommand(ctx context.Context, inv astral.Invocation, emi
 	if r.Command == "" || r.YieldTimeMS < 0 || r.MaxOutputTokens < 0 || inv.SessionID == "" {
 		return astral.ToolResult{}, notExecuted("cmd and owning Session are required; time and output limits cannot be negative")
 	}
+	session, canNotify := astral.ToolSessionFromContext(ctx)
+	if r.WakeOnExit && !canNotify {
+		return astral.ToolResult{}, notExecuted("wake_on_exit requires a ToolSession")
+	}
 	login := true
 	if r.Login != nil {
 		login = *r.Login
@@ -78,9 +83,17 @@ func (t backendTool) execCommand(ctx context.Context, inv astral.Invocation, emi
 	}
 	// start returns with the interaction token held; no other call can consume
 	// initial output before the initial exec_command response is assembled.
-	defer p.release()
+	defer t.set.releaseInteraction(p)
 	waitMS := min(max(r.YieldTimeMS, 250), 30000)
-	return t.set.collect(ctx, p, time.Duration(waitMS)*time.Millisecond, min(r.MaxOutputTokens, t.set.options.MaxOutputTokens), start, emit), nil
+	result := t.set.collect(ctx, p, time.Duration(waitMS)*time.Millisecond, min(r.MaxOutputTokens, t.set.options.MaxOutputTokens), start, emit)
+	if canNotify && ctx.Err() == nil {
+		t.set.mu.Lock()
+		if t.set.processes[p.id] == p && !p.unavailable {
+			p.notification = &commandNotification{session: session, executionID: inv.ExecutionID, wake: r.WakeOnExit}
+		}
+		t.set.mu.Unlock()
+	}
+	return result, nil
 }
 
 func (t backendTool) writeStdin(ctx context.Context, inv astral.Invocation, emit func(astral.ToolProgress)) (astral.ToolResult, error) {
@@ -101,7 +114,10 @@ func (t backendTool) writeStdin(ctx context.Context, inv astral.Invocation, emit
 	if err := p.acquire(ctx); err != nil {
 		return astral.ToolResult{}, err
 	}
-	defer p.release()
+	defer t.set.releaseInteraction(p)
+	if err := ctx.Err(); err != nil {
+		return astral.ToolResult{}, notExecuted(err.Error())
+	}
 	// Approval and queueing can take time; validate the registry entry again.
 	if current, err := t.set.lookup(r.SessionID, inv.SessionID); err != nil || current != p {
 		return astral.ToolResult{}, notExecuted("terminal session is no longer available")
@@ -175,7 +191,7 @@ func chunkID() string {
 
 func processDefinitions() []astral.ToolDefinition {
 	return []astral.ToolDefinition{
-		{Name: "exec_command", Version: "2", Description: "Run a shell command, returning output or a session ID for ongoing interaction. tty=true allocates a PTY; false uses pipes with closed stdin. Shell and workdir default to the backend's settings for the pinned binding. Login defaults to true. yield_time_ms defaults to 10000 and is clamped to 250-30000 ms. Yielding leaves the process running. max_output_tokens defaults to 10000 and may be capped by host policy.", Parameters: json.RawMessage(`{"type":"object","properties":{"cmd":{"type":"string","minLength":1},"workdir":{"type":"string"},"shell":{"type":"string"},"login":{"type":"boolean"},"tty":{"type":"boolean"},"yield_time_ms":{"type":"integer","minimum":0},"max_output_tokens":{"type":"integer","minimum":0}},"required":["cmd"],"additionalProperties":false}`)},
+		{Name: "exec_command", Version: "3", Description: "Run a shell command, returning output or a session ID for ongoing interaction. tty=true allocates a PTY; false uses pipes with closed stdin. Shell and workdir default to the backend's settings for the pinned binding. Login defaults to true. yield_time_ms defaults to 10000 and is clamped to 250-30000 ms. Yielding leaves the process running. max_output_tokens defaults to 10000 and may be capped by host policy.", Parameters: json.RawMessage(`{"type":"object","properties":{"cmd":{"type":"string","minLength":1},"wake_on_exit":{"type":"boolean","default":false,"description":"Resume automatically when a background command exits, even on failure. You can end your turn and collect the result with write_stdin when notified."},"workdir":{"type":"string"},"shell":{"type":"string"},"login":{"type":"boolean"},"tty":{"type":"boolean"},"yield_time_ms":{"type":"integer","minimum":0},"max_output_tokens":{"type":"integer","minimum":0}},"required":["cmd"],"additionalProperties":false}`)},
 		{Name: "write_stdin", Version: "2", Description: "Write chars to an existing exec_command session and return recent output. Empty chars polls without writing. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default, returning sooner when the process exits. max_output_tokens defaults to 10000 and may be capped. The session retains its original binding after environment changes. Send Ctrl-C as \\u0003 to interrupt.", Parameters: json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"integer","minimum":1},"chars":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0},"max_output_tokens":{"type":"integer","minimum":0}},"required":["session_id"],"additionalProperties":false}`)},
 	}
 }

@@ -194,15 +194,22 @@ func TestHandoffRejectsIncompleteAndMixedCalls(t *testing.T) {
 			}
 			s := newSession(t, newSessions(t, c), core.SessionOptions{})
 			_, err := wait(t, start(t, s, "do not lose"))
-			if name == "mixed" && err == nil || name == "length" && !errors.Is(err, core.ErrIncompleteResponse) {
+			if name == "length" && !errors.Is(err, core.ErrIncompleteResponse) {
 				t.Fatalf("error: %v", err)
 			}
 			view, readErr := s.ReadContext(context.Background())
 			if readErr != nil || effects.Load() != 0 || !strings.Contains(requestText(view.Request), "do not lose") || s.State().Branch.CompactionID != "" {
 				t.Fatalf("rejected handoff changed history %v", readErr)
 			}
-			if name != "length" && name != "mixed" && (err != nil || len(m.observed()) != 2 || !m.observed()[1].Messages[2].IsError) {
-				t.Fatalf("expected one tool failure %v", err)
+			if name != "length" && (err != nil || len(m.observed()) != 2 || !m.observed()[1].Messages[2].IsError) {
+				t.Fatalf("expected tool failure followed by normal continuation: %v", err)
+			}
+			if name == "mixed" {
+				results := toolResults(s)
+				if len(results) != 2 || results[0].Code != "invalid_tool_batch" || results[1].Code != "invalid_tool_batch" ||
+					!strings.Contains(results[1].Content[0].Text, `Tool "handoff" must be called alone.`) {
+					t.Fatalf("mixed handoff: %+v", results)
+				}
 			}
 		})
 	}

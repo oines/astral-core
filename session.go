@@ -26,6 +26,8 @@ type Session struct {
 	modelID            string
 	preparing          bool
 	tools              map[string]registeredTool
+	toolView           *toolSession
+	toolTarget         ToolSession
 	id, rolloutID      string
 	state              RuntimeState
 	window             []Entry
@@ -220,6 +222,10 @@ func configureSession(config Config, id string) (*Session, error) {
 		}
 		s.tools[definition.Name] = registeredTool{tool: tool, definition: definition, schema: validator}
 	}
+	s.toolTarget = s
+	if config.ToolSession != nil {
+		s.toolTarget = config.ToolSession(id)
+	}
 	s.events.init(id)
 	return s, nil
 }
@@ -270,6 +276,7 @@ func (s *Session) beginMaintenance(ctx context.Context) (context.Context, func()
 }
 func (s *Session) Cancel() {
 	s.mu.Lock()
+	s.cancelToolInputsLocked()
 	defer s.mu.Unlock()
 	if s.maintenanceCancel != nil {
 		s.maintenanceCancel()
