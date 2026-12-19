@@ -21,6 +21,10 @@ type Config struct {
 	SystemPrompt           string
 	Options                GenerationOptions
 	Tools                  []Tool
+	// ToolSession optionally binds a Host admission adapter to each Session ID,
+	// including forks. A nil factory uses the SDK implementation. A factory
+	// returning nil withholds access for that Session.
+	ToolSession func(sessionID string) ToolSession
 	// ResolveModel resolves a fresh selection, including mutable model defaults.
 	ResolveModel func(context.Context, ModelSelection) (ResolvedModel, error)
 	// RestoreModel reconstructs a previously frozen target without applying

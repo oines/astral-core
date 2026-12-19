@@ -61,7 +61,7 @@ MaxContextBytes 默认 32 MiB、最小 4096，约束实际 Request；历史工�
 
 `Compaction.Handoff` 默认为 nil。`&HandoffPolicy{}` 启用内置的独占工具和一次 80% 提醒。Host 可提供 `ResolveHandoff(ctx)` 动态返回当前策略，优先于静态值。新生成和 InspectContext 使用最新策略，冻结请求、重试与已发起的工具调用沿用其原始声明。启用时 Host 不能同时注册同名工具。关闭后新生成不暴露工具、交接指令和历史提醒，不移除已提交的摘要。ReadContext 保留重建已冻结请求所需的历史投影。
 
-`handoff({summary, keep_recent})` 只允许完整的独占调用和可选推理块。参数与授权仍经工具管线校验。summary 为非空文本，keep_recent 默认为 true，按正常保留预算选取完整消息和工具批次。false 省略交接前的原文。该调用只准备本地交接，无外部工具副作用。下一次请求按摘要、边界提示、保留原文、待投递上下文、最新环境和驱动输入的顺序构建，在同一 Run 中复查并原子采用。模型看不到已采用的调用参数和准备回执。无需独立摘要调用，交接不结束 Run。取消或准备失败保留原窗口，新 Run 不自动套用旧回执。
+`handoff({summary, keep_recent})` 只允许完整的独占调用和可选推理块。参数与授权仍经工具管线校验。summary 为非空文本，keep_recent 默认为 true，按正常保留预算选取完整消息和工具批次。false 省略交接前的原文。该调用只准备本地交接，无外部工具副作用。下一次请求按摘要、边界提示、保留原文、待投递上下文、最新环境和驱动输入的顺序构建，在同一 Run 中复查并原子采用。模型看不到已采用的调用参数和准备回执。保留原文时，默认结束提示明确说明交接已完成，提醒模型从当前状态继续。无需独立摘要调用，交接不结束 Run。取消或准备失败保留原窗口，新 Run 不自动套用旧回执。
 
 Host 可以替换 `ToolDescription` 和 `BoundaryNotice`。每个 `Reminders` 元素指定 `Threshold`（大于 0 且不超过 1）和非空 `Prompt`。nil 使用默认提醒，空数组不提醒。阈值以普通生成的压缩触发线为分母，提示可使用 `{{used_tokens}}`、`{{context_window}}`、`{{usage_percent}}`（占完整窗口的百分比）、`{{remaining_tokens}}`、`{{compaction_threshold}}` 和 `{{tokens_until_compaction}}`。
 
@@ -110,11 +110,41 @@ text_delta / reasoning_delta / tool_call_delta 的 content_index 必须引用最
 
 Request.Options 保留未指定与显式零值/false 的差别，Reasoning.Effort 使用 Provider 原生值。Core 校验结构，Models 验证协议能力。默认复用当前模型时，摘要采用 Compaction.Options，其中未指定的 Reasoning 继承当前模型解析后的推理设置，包括显式关闭、档位或预算。普通生成的 tool_choice 和 response_format 不随之继承。指定独立 Compaction.ModelID 时，通过该模型的 ResolveModel 合并其默认值与 Compaction.Options，并使用最终解析参数。SelectModel 不截断已经冻结的请求；准备与 compact 期间明确返回 ErrBusy；下一请求解析新选择。
 
+## 工具向原会话投递输入
+
+在工具的 `Execute` 或 `ToolFunc.Run` 内用 `session, ok := core.ToolSessionFromContext(ctx)` 取得受限句柄。调用结束后只保留句柄。后台工作使用自己的 Context、截止时间和稳定的输入 ID，勿保留本次调用的 Context 或进度回调。工具自己判断业务事件何时发生。Core 不轮询工具。
+
+- `InjectContext` 接收 `Input.Contexts`，可以触发维护或压缩，不会启动对话。
+- `Steer` 和 `FollowUp` 使用原有队列、投递边界与幂等语义。二者只入队。
+- 需要唤醒时显式调用 `Continue`，成功返回 `*Run`。已有 Run 时返回 `ErrBusy`，由当前 Run 消费队列。若恰逢独立维护且有待处理输入，默认实现等待维护结束再尝试启动，等待可取消。输入已经消费完毕时可能返回 `ErrNotContinuable`。
+
+例如，任务完成后可以用以下函数报告一次结果。调用方自行管理后台任务的生命期。
+
+```go
+func notify(ctx context.Context, session core.ToolSession, id, text string) error {
+    receipt, err := session.Steer(ctx, core.Input{ID: id, Message: core.User(text)})
+    if err != nil || receipt.State != core.InputPending {
+        return err
+    }
+    _, err = session.Continue(ctx)
+    if errors.Is(err, core.ErrBusy) || errors.Is(err, core.ErrNotContinuable) {
+        return nil
+    }
+    return err
+}
+```
+
+句柄可以跨越正常的 Run 结束。Session.Cancel、Run 取消完成或 Session.Close 使旧句柄失效。重开或 Fork 不会把旧句柄指向新会话。已成功入队的输入仍服从原有持久化与取消规则。
+
+默认使用原 Session 的实现。需要统一检查权限、管理模型切换或观察 Run 的 Host 可设置 `Config.ToolSession`，按 Session ID 返回实现这四个方法的适配器，返回 nil 则不提供访问。适配器应保持队列语义，在维护期间自行安排已请求的继续执行。直接调用工具、没有注入句柄时，`ToolSessionFromContext` 返回 false。
+
 ## 工具事实、审批与控制
 
 普通工具持久顺序是 prepared → authorized → started → completed → result。Invocation 包含稳定 ExecutionID、AssistantID、Call 和 Host 私有 Binding。TargetedTool.Bind 的结果在 Prepared 时冻结，恢复不重新绑定。Binding 不进入模型或摘要。
 
 非串行批次先按声明顺序完成全部预检，再按 MaxParallelTools 派发。Sequential / MayEndRun 会串行化批次；Exclusive 要求调用独占该回复。结果按调用声明顺序进入下一请求，执行可以乱序完成。
+
+已完整生成的回复若违反独占约束，或在 MayEndRun、内置 handoff 调用外带有不允许的内容，整批在绑定、审批与执行之前拒绝。每个调用按顺序收到 `invalid_tool_batch` 错误和 `OutcomeNotExecuted`，由模型在同一 Run 修正。恢复时复用已提交的结果，补齐缺失的错误。模型协议损坏等无法构造合法工具结果的情况仍按生成失败处理。
 
 BeforeToolCall 可以通过 ToolContext.AwaitApproval 使用一个稳定审批门。请求和决定持久化；相同决定幂等，冲突决定返回 ErrAlreadyResolved。authorized 提交前 Hook 可能重入，审批门外不应产生外部副作用。AfterToolCall 返回结果补丁，可修改交付内容而不能改实际 Outcome；恢复已 completed 操作不重新运行该 Hook。
 

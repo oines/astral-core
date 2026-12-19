@@ -24,6 +24,8 @@ type HandoffPolicy struct {
 	BoundaryNotice  string
 }
 
+const defaultHandoffHistoryEnd = "End of retained history. Your handoff has already completed successfully. Continue from the current state without repeating it."
+
 const (
 	HandoffReminderKind       = "handoff.reminder"
 	handoffVersion            = "core.handoff.v1"
@@ -167,7 +169,10 @@ func (s *Session) draftHandoff(ctx context.Context, model Model, path []Entry, r
 		if path[idx].Kind != EntryCompaction {
 			record.ThroughID = path[idx-1].ID
 			record.BoundaryNotice += handoffRecentBoundary
-			record.HistoryEndNotice = s.config.Compaction.historyEndNotice()
+			record.HistoryEndNotice = s.config.Compaction.HistoryEndNotice
+			if strings.TrimSpace(record.HistoryEndNotice) == "" {
+				record.HistoryEndNotice = defaultHandoffHistoryEnd
+			}
 			break
 		}
 		start++

@@ -111,9 +111,6 @@ func (s *Session) callModel(ctx context.Context, model Model, request Request, c
 				err = validateReply(reply)
 			}
 		}
-		if err == nil {
-			err = validateToolBatch(reply.Message, frozen.Tools)
-		}
 		if err == nil && call.purpose == "compaction" && len(reply.Message.ToolCalls()) != 0 {
 			err = fmtInvalid("summarizer returned tool calls")
 		}

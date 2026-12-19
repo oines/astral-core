@@ -14,15 +14,14 @@ type batchOutcome struct {
 
 func (a *Session) executeBatch(ctx context.Context, run *Run, assistant Frame) (batchOutcome, error) {
 	definitions := map[string]ToolDefinition{}
-	declarations := a.batchTools()
-	if err := validateToolBatch(assistant.Message, declarations); err != nil {
-		return batchOutcome{}, err
-	}
-	for _, d := range declarations {
+	for _, d := range a.batchTools() {
 		definitions[d.Name] = d
 	}
-	sequential := false
 	calls := assistant.Message.ToolCalls()
+	if rejected := batchRejection(assistant.Message, calls, definitions); rejected != nil {
+		return batchOutcome{}, a.rejectBatch(ctx, run, assistant, calls, rejected)
+	}
+	sequential := false
 	for _, c := range calls {
 		sequential = sequential || definitions[c.Name].Sequential || definitions[c.Name].MayEndRun
 	}
@@ -189,7 +188,7 @@ func (a *Session) executeTool(ctx context.Context, run *Run, assistant Frame, ca
 		return a.commitToolResult(ctx, inv, toolFailure("cancelled", "Cancelled before dispatch.", OutcomeNotExecuted), false)
 	}
 	a.publish(Event{Type: EventToolStart, RunID: run.id, TurnID: inv.TurnID, ToolCallID: call.ID, ExecutionID: inv.ExecutionID})
-	execution, executeErr := invokeTool(ctx, registered.tool, effective, func(p ToolProgress) {
+	execution, executeErr := invokeTool(a.toolContext(ctx), registered.tool, effective, func(p ToolProgress) {
 		a.publish(Event{Type: EventToolUpdate, RunID: run.id, TurnID: inv.TurnID, ToolCallID: call.ID, ExecutionID: inv.ExecutionID, Progress: &p})
 	})
 	if execution.Result != nil {

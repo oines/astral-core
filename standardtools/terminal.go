@@ -20,8 +20,9 @@ type terminal struct {
 	process      Process
 	tty          bool
 	interaction  chan struct{}
-	lastUsed     time.Time // guarded by Set.mu
-	unavailable  bool      // guarded by Set.mu; retained for cleanup after unknown exit
+	notification *commandNotification // guarded by Set.mu
+	lastUsed     time.Time            // guarded by Set.mu
+	unavailable  bool                 // guarded by Set.mu; retained for cleanup after unknown exit
 	mu           sync.Mutex
 	pending      headTailBuffer
 	notify       chan struct{}
@@ -30,6 +31,21 @@ type terminal struct {
 	exitCode     int
 	waitErr      error
 	readErr      error
+}
+
+func (p *terminal) finished() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.exited && p.outputClosed && p.waitErr == nil
+}
+
+func (p *terminal) terminate(ctx context.Context) error {
+	// A backend may already have released its process once Wait and Output
+	// completed. An uncollected result only needs local removal in that case.
+	if p.finished() {
+		return nil
+	}
+	return terminateProcess(ctx, p.process)
 }
 
 func (p *terminal) signal() {
@@ -44,10 +60,6 @@ func (p *terminal) acquire(ctx context.Context) error {
 	case <-ctx.Done():
 		return notExecuted(ctx.Err().Error())
 	case <-p.interaction:
-		if err := ctx.Err(); err != nil {
-			p.release()
-			return notExecuted(err.Error())
-		}
 		return nil
 	}
 }
@@ -126,7 +138,7 @@ func (s *Set) start(ctx context.Context, inv astral.Invocation, request ProcessR
 	}
 	defer func() { s.mu.Lock(); delete(s.reserved, id); s.mu.Unlock() }()
 	if evicted != nil {
-		err := terminateProcess(ctx, evicted.process)
+		err := evicted.terminate(ctx)
 		if err == nil {
 			s.mu.Lock()
 			if s.processes[evicted.id] == evicted {
@@ -134,7 +146,7 @@ func (s *Set) start(ctx context.Context, inv astral.Invocation, request ProcessR
 			}
 			s.mu.Unlock()
 		}
-		evicted.release()
+		s.releaseInteraction(evicted)
 		if err != nil {
 			return nil, notExecuted("could not retire an older terminal: " + err.Error())
 		}
@@ -175,6 +187,7 @@ func (s *Set) start(ctx context.Context, inv astral.Invocation, request ProcessR
 			p.outputClosed, p.readErr = true, readErr
 			p.mu.Unlock()
 			p.signal()
+			s.processReady(p)
 		}()
 		output := process.Output()
 		if output == nil {
@@ -220,6 +233,7 @@ func (s *Set) start(ctx context.Context, inv astral.Invocation, request ProcessR
 		p.exited, p.exitCode, p.waitErr = true, code, err
 		p.mu.Unlock()
 		p.signal()
+		s.processReady(p)
 	}()
 	if closed {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)

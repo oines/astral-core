@@ -64,6 +64,10 @@ func (s *Session) begin(ctx context.Context, input *InputRecord) (*Run, InputRec
 		s.mu.Unlock()
 		return nil, InputReceipt{}, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, InputReceipt{}, err
+	}
 	if input != nil {
 		if receipt, exists, err := s.existingInputLocked(ctx, *input); err != nil || exists {
 			s.mu.Unlock()
@@ -145,6 +149,9 @@ func (s *Session) drive(ctx context.Context, run *Run) {
 		cleanup, cancel := persistContext(ctx)
 		if !endLocked {
 			s.mu.Lock()
+		}
+		if status == "cancelled" {
+			s.cancelToolInputsLocked()
 		}
 		record := RunRecord{ID: run.id, Status: status, EndReason: endReason}
 		if runErr != nil {

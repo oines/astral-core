@@ -48,7 +48,7 @@ config.Tools = set.Tools()
 
 | 工具 | 必填参数 | 可选参数与默认值 |
 | --- | --- | --- |
-| `exec_command` | `cmd: string`，非空 | `workdir?: string`、`shell?: string`；`login?: boolean = true`；`tty?: boolean = false`；`yield_time_ms?: integer = 10000`；`max_output_tokens?: integer = 10000` |
+| `exec_command` | `cmd: string`，非空 | `workdir?: string`、`shell?: string`；`login?: boolean = true`；`tty?: boolean = false`；`wake_on_exit?: boolean = false`、`yield_time_ms?: integer = 10000`；`max_output_tokens?: integer = 10000` |
 | `write_stdin` | `session_id: integer >= 1` | `chars?: string = ""`；`yield_time_ms?: integer = 250`，空输入时最低等待 5000ms；`max_output_tokens?: integer = 10000` |
 | `read` | `path: string` | `offset?: number`，默认 1；`limit?: number`，未提供时不施加调用级行数限制 |
 | `write` | `path: string`；`content: string`，允许空字符串 | 无 |
@@ -106,7 +106,7 @@ Windows 同时支持盘符、UNC、`~\`、`file:///C:/...` 与 `file://server/sh
 ## 命令工具
 
 ```json
-{"cmd":"go test ./...","workdir":"/project","yield_time_ms":1000,"max_output_tokens":2000}
+{"cmd":"go test ./...","workdir":"/project","wake_on_exit":true,"yield_time_ms":1000,"max_output_tokens":2000}
 {"cmd":"python3 -q","tty":true,"login":false,"yield_time_ms":250}
 {"session_id":12345,"chars":"print(1 + 1)\n","yield_time_ms":250}
 {"session_id":12345,"chars":"","yield_time_ms":5000}
@@ -125,6 +125,13 @@ Windows 同时支持盘符、UNC、`~\`、`file:///C:/...` 与 `file://server/sh
 | `max_output_tokens` | 默认 10000，并受 Set 上限约束；显式 0 不保留原始输出正文，但仍返回截断提示 |
 | 活跃进程数 | 默认最多 64；满时回收最久未用且当前没有交互的会话，全部忙则拒绝新启动 |
 | 输出缓冲 | 每个进程未读输出、每次调用收集输出各默认最多 1 MiB，保留头尾并标记省略 |
+
+等待窗口内直接结束的命令只返回一次结果。对已经返回数字句柄的命令，进程退出且输出收齐后，如果结果仍可领取，Set 会向原会话投递一条 `command_sessions` 通知。它使用 RoleUser，只包含句柄、状态和取回提示。输出仍由 `write_stdin` 读取。
+
+- 默认使用 `InjectContext`，空闲时不唤醒模型。
+- `wake_on_exit: true` 时使用 `Steer` 入队并显式请求 `Continue`。模型可以先做其他工作，也可以结束当前回合，等待命令成功或以非零退出码结束。缺少 ToolSession 时此选项在执行前返回错误。
+- 同一会话、同一唤醒方式的相邻退出可以合并。正在进行的 `write_stdin` 优先收取结果。投递前已取完、已淘汰或无法确认退出的进程不通知。通知和随后进行的领取可以交错，已收到结果时无需再次领取。
+- 通知依赖仍有效的会话句柄、Set 和进程。停止或关闭后，不会为旧命令新建唤醒。重启不恢复进程监视。
 
 等待窗口结束会返回数字 `session_id`，不会终止命令。`write_stdin` 只交付上次取走之后的新输出；各进程可以并行，同一进程的读写串行。完成结果包含 `exit_code`，该 ID 随后不可再次使用。输出正文采用 Codex 的约 4 字节 / Token 估算，按 UTF-8 边界保留头尾，插入 `…N tokens truncated…`。普通返回按 Set 的 Token 上限增加 20% 序列化余量，并为状态头和截断提示预留空间；较小的调用级预算仍限制正文。缓冲区省略字节数独立保留，后续截断不会抹掉该提示。精确 Provider 预算由 Session 的独立 TokenEstimator 检查。
 

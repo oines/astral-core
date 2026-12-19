@@ -255,3 +255,52 @@ func TestCompletedToolControlSurvivesColdStoreReopen(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedBatchRecoveryOnlyExecutesCorrectedCall(t *testing.T) {
+	eachStore(t, func(t *testing.T, base astral.Store) {
+		ctx := context.Background()
+		var effects atomic.Int32
+		stop := controlTool("halt", func(context.Context, astral.Invocation, func(astral.ToolProgress)) (astral.ToolExecution, error) {
+			t.Error("rejected control executed")
+			return astral.ToolExecution{EndRun: &astral.RunEnd{}}, nil
+		})
+		work := call("work", "echo", `{"value":"ok"}`)
+		m := model(func(_ context.Context, n int, r astral.Request, _ func(astral.ModelEvent)) (astral.Reply, error) {
+			switch n {
+			case 1:
+				return calls(work, call("stop", "halt", `{}`)), nil
+			case 2:
+				if len(r.Messages) != 4 || r.Messages[2].ToolCallID != "work" || r.Messages[3].ToolCallID != "stop" ||
+					!r.Messages[2].IsError || !r.Messages[3].IsError || effects.Load() != 0 {
+					t.Error("incomplete or reordered tool rejections after restart")
+				}
+				return calls(work), nil
+			default:
+				return answer("done"), nil
+			}
+		})
+		st := &faultStore{Store: base, kind: astral.EntryToolResult}
+		c := testConfig(m, st)
+		c.Tools = []astral.Tool{stop, echoTool(&effects)}
+		s := newSession(t, newSessions(t, c), astral.SessionOptions{})
+		if _, err := wait(t, start(t, s, "work")); err == nil || !st.fired.Load() {
+			t.Fatal("expected an interrupted rejection")
+		}
+		if err := s.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.Store = base
+		resumed, err := newSessions(t, c).OpenSession(ctx, s.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := resumed.Continue(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitOK(t, run)
+		if effects.Load() != 1 || len(toolResults(resumed)) != 3 || len(m.observed()) != 3 {
+			t.Fatal("expected two rejections and one corrected call")
+		}
+	})
+}

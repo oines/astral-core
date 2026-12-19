@@ -139,6 +139,9 @@ func (s *Session) enqueue(ctx context.Context, kind InputKind, input Input) (Inp
 	if s.closed {
 		return InputReceipt{}, false, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return InputReceipt{}, false, err
+	}
 	if old, exists, err := s.existingInputLocked(ctx, q); err != nil || exists {
 		return old, false, err
 	}

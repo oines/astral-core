@@ -27,18 +27,19 @@ type Options struct {
 // it across Agent runs; close it explicitly when its host/runtime is torn down.
 // Agent.Close does not close a host-owned Set. It never provisions a runtime.
 type Set struct {
-	backend   Backend
-	options   Options
-	mu        sync.Mutex
-	closed    bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	active    sync.WaitGroup
-	workers   sync.WaitGroup
-	processes map[int]*terminal
-	reserved  map[int]bool
-	nextID    uint32
-	issuedIDs uint32
+	backend     Backend
+	options     Options
+	mu          sync.Mutex
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	active      sync.WaitGroup
+	workers     sync.WaitGroup
+	processes   map[int]*terminal
+	completions map[int]*terminal
+	reserved    map[int]bool
+	nextID      uint32
+	issuedIDs   uint32
 }
 
 // New creates a tool set. At most one Options value may be supplied.
@@ -178,7 +179,7 @@ func (s *Set) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	var errs []error
 	for _, p := range processes {
-		if err := terminateProcess(ctx, p.process); err != nil {
+		if err := p.terminate(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}
