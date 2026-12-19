@@ -57,8 +57,9 @@ func TestHandoffContinuesWithSteeringAndNoReceipt(t *testing.T) {
 				t.Fatal("tool or initial reminder missing")
 			}
 			last := reqs[2].Messages
-			if (strings.Count(requestText(reqs[2]), core.DefaultHistoryEndNotice) == 1) != keep || keep && last[len(last)-3].ContextKind != "compaction.history_end" {
-				t.Fatal("history end was not directly before new context")
+			const completed = "End of retained history. Your handoff has already completed successfully. Continue from the current state without repeating it."
+			if keep && last[len(last)-3].ContextKind != "compaction.history_end" {
+				t.Fatal("missing handoff completion notice before new context")
 			}
 			if strings.Contains(last[1].Content[0].Text, "verbatim recent history from before the handoff") != keep {
 				t.Fatal("incorrect recent history marker")
@@ -68,7 +69,10 @@ func TestHandoffContinuesWithSteeringAndNoReceipt(t *testing.T) {
 				strings.Contains(requestText(reqs[2]), "recent result") != keep {
 				t.Fatalf("handoff result: %+v", last)
 			}
-			for _, m := range last {
+			for i, m := range last {
+				if m.ContextKind == "compaction.history_end" && (!keep || i != len(last)-3 || m.Content[0].Text != completed) {
+					t.Fatal("unexpected handoff end notice or position")
+				}
 				if m.ContextKind == core.HandoffReminderKind || m.ToolCallID == "checkpoint" || m.Name == "handoff" {
 					t.Fatal("receipt or stale reminder was retained")
 				}
