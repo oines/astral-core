@@ -212,7 +212,7 @@ func TestUnresolvedControlCanBeResolvedToOrdinaryResult(t *testing.T) {
 }
 
 func TestCompletedToolControlSurvivesColdStoreReopen(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		t.Run(backend, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()

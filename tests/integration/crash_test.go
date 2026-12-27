@@ -81,6 +81,10 @@ func readCount(t *testing.T, dir, name string) int {
 }
 func durableStore(t *testing.T, backend, dir string) (astral.Store, func()) {
 	t.Helper()
+	if backend == "postgres" {
+		st := postgresStore(t, dir)
+		return st, func() { st.Close() }
+	}
 	if backend != "sqlite" {
 		t.Fatalf("unsupported test store %q", backend)
 	}
@@ -144,7 +148,7 @@ func TestCrashWorker(t *testing.T) {
 }
 
 func TestRealProcessCrashDoesNotReplaySideEffects(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		for _, stage := range []string{"before-start", "started", "lost-ack", "executed", "completed", "after-hook", "result"} {
 			t.Run(backend+"/"+stage, func(t *testing.T) {
 				dir := t.TempDir()

@@ -19,7 +19,7 @@ import (
 
 func eachStore(t *testing.T, fn func(*testing.T, astral.Store)) {
 	t.Helper()
-	for _, name := range []string{"memory", "sqlite"} {
+	for _, name := range append([]string{"memory"}, durableBackends()...) {
 		t.Run(name, func(t *testing.T) {
 			if name == "memory" {
 				fn(t, memory.New())
@@ -273,7 +273,7 @@ func TestCurrentFormatMarkersAgreeWithRuntimeState(t *testing.T) {
 }
 
 func TestProtocolPayloadsSurviveColdReopenAndFork(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		t.Run(backend, func(t *testing.T) {
 			dir := t.TempDir()
 			st, closeStore := durableStore(t, backend, dir)
