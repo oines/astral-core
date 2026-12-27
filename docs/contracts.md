@@ -157,7 +157,7 @@ MayEndRun 要求唯一 ToolCall，允许 Reasoning、不允许普通正文。返
 
 ## Store、历史与 Fork
 
-[PostgreSQL 接入说明](postgres.md)介绍了共享连接池、命名空间、分支依赖和引用计数。
+[PostgreSQL 接入说明](postgres.md)介绍了共享表部署、命名空间、分支依赖和引用计数。批量读取会话目录时，可以检查 Store 是否实现可选的 `SessionMetadataReader`。它只返回已提交的事实，活动 Session 的实时状态仍取自快照。
 
 根包 Store 提供 LoadState、Get、Scan、GetAttempt、ScanAttempts、Pending、Commit、LookupCommit、LookupInput 和 Fork。Get / Scan 按 RolloutID 读取；Attempt、状态、队列、提交与输入回执按 SessionID 读取。所有返回值是隔离副本。Attempt 分页游标按创建时的 Session Version 前进，不随结果完成改变；支持用途过滤和正反向扫描。
 

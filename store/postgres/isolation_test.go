@@ -1,15 +1,18 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,4 +202,93 @@ func TestLegacySchemasBlockInstallation(t *testing.T) {
 
 func (s *Store) read(ctx context.Context, fn func(scopedTx) error) error {
 	return s.transaction(ctx, s.begin(pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}), fn)
+}
+
+// Close the test socket immediately after the writes containing this body.
+// The backend may or may not have seen COMMIT. Replaying the identical
+// commit must converge to exactly one durable receipt in either case.
+type cutWire struct {
+	net.Conn
+	armed *atomic.Bool
+}
+
+const cutMarker = "lost-publication-ack-test-body"
+
+func (w cutWire) Write(b []byte) (int, error) {
+	n, err := w.Conn.Write(b)
+	if bytes.Contains(b[:n], []byte(cutMarker)) && w.armed.CompareAndSwap(true, false) {
+		_ = w.Conn.Close()
+	}
+	return n, err
+}
+
+func TestInterruptedBatchReleasesPoolAndReplaysReceipt(t *testing.T) {
+	admin := testPool(t)
+	cfg, err := pgx.ParseConfig(os.Getenv("ASTRAL_TEST_POSTGRES"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := cfg.DialFunc
+	var armed atomic.Bool
+	cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		c, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return cutWire{c, &armed}, nil
+	}
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	ctx := t.Context()
+	s, peer := openStore(t, db, t.TempDir()), openStore(t, db, t.TempDir())
+	committed(t, s, "same", initial("same", "start"))
+	committed(t, peer, "same", initial("same", "other"))
+	message := core.User(cutMarker)
+	next := batch("same", 1, core.Entry{ID: "appended", Kind: core.EntryMessage, ParentID: "message", Message: &message})
+
+	// Hold the rollout lock until the client's initial BEGIN/lock batch
+	// times out. A reused connection must never see an abandoned transaction.
+	tx, err := admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('astral.namespace_key',$1,true)", s.hexKey); err != nil {
+		t.Fatal(err)
+	}
+	var seq int64
+	if err = tx.QueryRowContext(ctx, "SELECT seq FROM astral_core.rollouts WHERE namespace_key=$1 AND id='same' FOR UPDATE", s.key).Scan(&seq); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	_, err = s.Commit(short, "same", next)
+	cancel()
+	if err == nil || short.Err() != context.DeadlineExceeded {
+		t.Fatalf("lock timeout: %v", err)
+	}
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupCommit(ctx, "same", next.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("timed out commit survived: %v", err)
+	}
+
+	// The TCP fixture uses sslmode=disable or a private Unix socket. Do
+	// not downgrade a caller's encrypted connection to inspect a marker.
+	if cfg.TLSConfig != nil {
+		t.Skip("response-loss fixture needs a plaintext disposable test socket")
+	}
+	armed.Store(true)
+	if _, err := s.Commit(ctx, "same", next); err == nil || armed.Load() {
+		t.Fatalf("expected response loss: %v", err)
+	}
+	if state, err := peer.LoadState(ctx, "same"); err != nil || state.Version != 1 {
+		t.Fatalf("peer state %d: %v", state.Version, err)
+	}
+	a := committed(t, s, "same", next)
+	b := committed(t, s, "same", next)
+	if a != b || a.Version != 2 {
+		t.Fatalf("divergent receipts: %+v %+v", a, b)
+	}
 }

@@ -1,5 +1,7 @@
 # SQLite 回归对照与 PostgreSQL 17 存储实测
 
+> 本页记录早期独立 schema 的测量。共享表版的性能与复现步骤见[后续对照](2026-12-28-store-shared-postgres.md)。
+
 本次测量针对 [Astral #143](https://github.com/oines/astral/issues/143) 的存储变更。Core 基线为 `31be9f78b91c206d5211c0edabd4d6c523781d27`，候选为 `afb9f5fa2fb5d5e99336b8daf50eed9226c78168`。测量程序和专项测试见 `34d06f9`，单独的冷开 CPU profile 入口见 `95a1c03`。没有改动模型调用、请求冻结、SQLite 编解码器或已发布迁移。
 
 [分阶段数据表](2026-12-27-store-postgres.tsv) 包括三个版本组合的全部阶段。每个组合启动 5 个独立进程，按正反顺序交替执行。机器为 macOS 27.3 arm64，Go 1.26.4，`GOMAXPROCS=8`，`GOGC=100`。PostgreSQL 17.12 使用本机独立集群、Unix socket、pgx stdlib 单连接，`fsync`、`synchronous_commit`、`track_io_timing` 均开启。
