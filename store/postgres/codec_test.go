@@ -13,6 +13,7 @@ func TestFrozenPayloadCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
 	want := bytes.Replace(source, []byte("package sqlite"), []byte("// Code generated from ../sqlite/00012_codec.go. DO NOT EDIT.\npackage postgres"), 1)
 	const path = "codec_generated.go"
 	if os.Getenv("ASTRAL_GENERATE_POSTGRES_CODEC") == "1" {
@@ -22,6 +23,7 @@ func TestFrozenPayloadCodec(t *testing.T) {
 		return
 	}
 	got, err := os.ReadFile(path)
+	got = bytes.ReplaceAll(got, []byte("\r\n"), []byte("\n"))
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatal("run go generate ./store/postgres")
 	}
