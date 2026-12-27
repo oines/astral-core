@@ -2,7 +2,7 @@
 
 ## Session 与所有权
 
-根包 `astral` 提供 `NewSession(ctx, Config, SessionOptions)` 和 `OpenSession(ctx, Config, id)`。Store 和一个估算器（`EstimateTokens` 或 `EstimateTokensReadOnly`）必填。新 Session 需要 Config.Model 或有效 Config.Selection；冷 OpenSession 不需要初始模型；Memory 与 SQLite 共用同一执行循环。Host 负责同一 ID 的唯一活动句柄与跨进程所有权。Store 乐观 CAS 拒绝冲突写入，但不能撤销已经执行的外部动作。
+根包 `astral` 提供 `NewSession(ctx, Config, SessionOptions)` 和 `OpenSession(ctx, Config, id)`。Store 和一个估算器（`EstimateTokens` 或 `EstimateTokensReadOnly`）必填。新 Session 需要 Config.Model 或有效 Config.Selection；冷 OpenSession 不需要初始模型；Memory、SQLite 和 PostgreSQL 共用同一执行循环。Host 负责同一 ID 的唯一活动句柄与跨进程所有权。Store 乐观 CAS 拒绝冲突写入，但不能撤销已经执行的外部动作。
 
 一个 Session 同时拥有一个 Run 或维护操作。冲突返回 ErrBusy。Fork 在固定、已提交的完整历史边界工作，不改变 Parent 的执行状态。OpenSession 只恢复已提交事实，不扫描环境、重放流、重启模型或恢复退避计时。
 
@@ -157,13 +157,15 @@ MayEndRun 要求唯一 ToolCall，允许 Reasoning、不允许普通正文。返
 
 ## Store、历史与 Fork
 
+[PostgreSQL 接入说明](postgres.md)介绍了共享连接池、命名空间、分支依赖和引用计数。
+
 根包 Store 提供 LoadState、Get、Scan、GetAttempt、ScanAttempts、Pending、Commit、LookupCommit、LookupInput 和 Fork。Get / Scan 按 RolloutID 读取；Attempt、状态、队列、提交与输入回执按 SessionID 读取。所有返回值是隔离副本。Attempt 分页游标按创建时的 Session Version 前进，不随结果完成改变；支持用途过滤和正反向扫描。
 
 格式 **11** 仅支持自身；旧格式返回 ErrUnsupportedFormat，不在运行时升级、导入或改写。SQLite 在变更 WAL/Schema 前检查逻辑格式、物理 schema 与迁移账本；当前逻辑格式 11 / schema 12，离线迁移支持公开的 schema 11 基线。Memory 具有相同的原子性，但不承诺进程退出后的持久性。
 
-可选维护接口 SessionDeleter.DeleteSession 由 Memory 和 SQLite 实现。Host 必须先停止并关闭目标 Session、阻止新的执行，再调用原子、幂等的永久删除；它清除私有 Rollout 的历史、Attempt、输入、队列与提交回执。多个 Session 共享同一 Rollout 时返回 ErrConflict，保留全部数据。Detached Fork 拥有独立副本，不受来源删除影响。删除业务元数据、索引和恢复未完成维护由 Host 负责，不调用模型或工具。
+可选维护接口 SessionDeleter.DeleteSession 由 Memory、SQLite 和 PostgreSQL 实现。Host 必须先停止并关闭目标 Session、阻止新的执行，再调用原子、幂等的永久删除；它清除私有 Rollout 的历史、Attempt、输入、队列与提交回执。多个 Session 共享同一 Rollout 时返回 ErrConflict，保留全部数据。Detached Fork 拥有独立副本，不受来源删除影响。删除业务元数据、索引和恢复未完成维护由 Host 负责，不调用模型或工具。
 
-可选维护接口 `BranchDeleter.DeleteBranch(ctx, BranchDeleteRequest)` 由 Memory 和 SQLite 实现，用于共享 Rollout 的递归删枝，不改变原有 `DeleteSession` 契约。请求只选择 `SessionID` 或 `RolloutID`：按 Session 选择时，共享 Fork 仅删除该 Session 自己追加的历史及其在同一 Rollout 中的所有历史后代，保留祖先的 `Creation.ForkEntryID`；尚未追加历史的共享 Fork 仍删除其执行状态和操作记录。非共享 Session 选择整个自身 Rollout，包括它的共享 Fork。按 Rollout 选择时，`EntryID` 指定包含起点的历史子树；省略 EntryID 或选择根历史节点表示整个 Rollout。Detached Fork 的独立 Rollout 不随来源删枝删除，Fork 的来源标识只保留出处，不构成跨 Rollout 的删除依赖。
+可选维护接口 `BranchDeleter.DeleteBranch(ctx, BranchDeleteRequest)` 由 Memory、SQLite 和 PostgreSQL 实现，用于共享 Rollout 的递归删枝，不改变原有 `DeleteSession` 契约。请求只选择 `SessionID` 或 `RolloutID`：按 Session 选择时，共享 Fork 仅删除该 Session 自己追加的历史及其在同一 Rollout 中的所有历史后代，保留祖先的 `Creation.ForkEntryID`；尚未追加历史的共享 Fork 仍删除其执行状态和操作记录。非共享 Session 选择整个自身 Rollout，包括它的共享 Fork。按 Rollout 选择时，`EntryID` 指定包含起点的历史子树；省略 EntryID 或选择根历史节点表示整个 Rollout。Detached Fork 的独立 Rollout 不随来源删枝删除，Fork 的来源标识只保留出处，不构成跨 Rollout 的删除依赖。
 
 删枝原子移除受影响 Session 的状态、输入、Pending、Attempt、提交回执及分支操作记录；删除范围之前的祖先历史即使由被删 Session 写入，也保留给存活分支。返回 `BranchDeleteResult`，包含 RolloutID 和排序后的实际删除 SessionIDs。Host 必须在调用前停止、关闭所有受影响 Session 并阻止新的执行，负责保存业务删除意图、处理自己的关系和外部索引；Core 不解释 Host 的任务、权限或父子关系。不存在的目标幂等成功，不重复使用已删除身份；重试的 SessionIDs 可以为空，Host 不依赖该列表恢复第一次调用的结果。
 
