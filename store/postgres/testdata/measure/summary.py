@@ -15,7 +15,7 @@ def summarize(directory):
         "data_B wal_B read_B write_B pg_cpu_us pg_rss_B pg_read_B pg_write_B "
         "avg_sent_B avg_received_B avg_exchanges payloads refs".split()
     )
-    for store in ("ref", "now", "pg"):
+    for store in sys.argv[2:] or ("ref", "now", "pg"):
         trials = []
         for filename in sorted(directory.glob("final." + store + "[0-9]*")):
             trials.append([json.loads(line) for line in filename.read_text().splitlines()])

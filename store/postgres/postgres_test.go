@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,9 @@ func testPool(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	if err := Initialize(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 
@@ -37,7 +41,7 @@ func openStore(t *testing.T, db *sql.DB, name string) *Store {
 	}
 	t.Cleanup(func() {
 		s.Close()
-		if _, err := db.Exec("DROP SCHEMA IF EXISTS " + s.Schema() + " CASCADE"); err != nil {
+		if err := DeleteNamespace(context.Background(), db, name); err != nil {
 			t.Error(err)
 		}
 	})
@@ -75,12 +79,15 @@ func verifyBodies(t *testing.T, s *Store, count int) {
 	t.Helper()
 	var n int
 	var balanced bool
-	err := s.pool.QueryRow(`WITH owners AS (
-		SELECT hashes FROM `+s.schema+`.entries UNION ALL SELECT hashes FROM `+s.schema+`.sessions
-		UNION ALL SELECT hashes FROM `+s.schema+`.attempts
-	), totals AS (SELECT unnest(hashes) AS hash,count(*) AS n FROM owners GROUP BY 1)
-	SELECT count(*),NOT EXISTS(SELECT FROM totals FULL JOIN `+s.schema+`.payloads USING(hash) WHERE n IS DISTINCT FROM refs)
-	FROM `+s.schema+`.payloads`).Scan(&n, &balanced)
+	err := s.read(t.Context(), func(tx scopedTx) error {
+		return tx.QueryRow(t.Context(), `WITH owners AS (
+		SELECT hashes FROM astral_core.entries WHERE namespace_key=$1 UNION ALL SELECT hashes FROM astral_core.sessions WHERE namespace_key=$1
+		UNION ALL SELECT hashes FROM astral_core.attempts WHERE namespace_key=$1
+	), totals AS (SELECT unnest(hashes) AS hash,count(*) AS n FROM owners GROUP BY 1),
+	live AS (SELECT hash,refs FROM astral_core.payloads WHERE namespace_key=$1)
+	SELECT count(*),NOT EXISTS(SELECT FROM totals FULL JOIN live USING(hash) WHERE n IS DISTINCT FROM refs)
+	FROM live`, tx.key).Scan(&n, &balanced)
+	})
 	if err != nil || !balanced || n != count {
 		t.Fatalf("body count=%d want %d, balanced=%v: %v", n, count, balanced, err)
 	}
@@ -124,10 +131,16 @@ func TestNamespaceAndPoolOwnership(t *testing.T) {
 	if err := db.QueryRow("SHOW search_path").Scan(&after); err != nil || after != before {
 		t.Fatalf("path before=%q after=%q: %v", before, after, err)
 	}
-	if _, err := db.Exec("UPDATE " + reopened.Schema() + ".format SET schema_version=99"); err != nil {
+	// Never publish a format change into the shared test installation.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(ctx, db, names[1]); !errors.Is(err, core.ErrUnsupportedFormat) {
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE astral_core.format SET schema_version=99"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFormat(ctx, tx); !errors.Is(err, core.ErrUnsupportedFormat) {
 		t.Fatalf("unrecognized database accepted: %v", err)
 	}
 	if _, err := Open(ctx, db, ""); !errors.Is(err, core.ErrInvalid) {
@@ -295,7 +308,10 @@ func TestPendingPageAndInputRevision(t *testing.T) {
 		t.Fatal("receipt did not follow revision", err)
 	}
 	verifyBodies(t, s, 1)
-	if _, err = s.pool.ExecContext(ctx, "DELETE FROM "+s.Schema()+".payloads"); err != nil {
+	if err = s.write(ctx, func(tx scopedTx) error {
+		_, err := tx.Exec(ctx, "DELETE FROM astral_core.payloads WHERE namespace_key=$1", tx.key)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.LookupInput(ctx, "s", "b"); !errors.Is(err, core.ErrCorrupt) {

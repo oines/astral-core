@@ -10,7 +10,7 @@ import (
 	core "github.com/oines/astral-core"
 )
 
-func readState(ctx context.Context, tx pgx.Tx, id string, raw []byte) (core.RuntimeState, error) {
+func readState(ctx context.Context, tx scopedTx, id string, raw []byte) (core.RuntimeState, error) {
 	var s core.RuntimeState
 	if err := readValue(ctx, tx, raw, state12, &s); err != nil {
 		return s, err
@@ -23,12 +23,32 @@ func readState(ctx context.Context, tx pgx.Tx, id string, raw []byte) (core.Runt
 	}
 	return s, nil
 }
-func (s *Store) LoadState(ctx context.Context, id string) (state core.RuntimeState, err error) {
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		var raw []byte
-		if err := tx.QueryRow(ctx, "SELECT state FROM sessions WHERE id=$1", id).Scan(&raw); err != nil {
-			return err
+
+// The first query shares a round trip with BEGIN. Keep the snapshot for
+// optional hydration, including when the last payload reference is removed.
+func (s *Store) readRow(ctx context.Context, query string, args, dest []any, decode func(scopedTx) error) error {
+	b := s.begin(pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	// A missing input is the normal case on admission. Returning ErrNoRows
+	// from a pgx batch callback invalidates the whole batch's statement cache.
+	var scanErr error
+	b.Queue(query, args...).QueryRow(func(row pgx.Row) error {
+		scanErr = row.Scan(dest...)
+		return nil
+	})
+	if decode == nil {
+		b.Queue("COMMIT")
+	}
+	return s.transaction(ctx, b, func(tx scopedTx) error {
+		if scanErr != nil || decode == nil {
+			return scanErr
 		}
+		return decode(tx)
+	})
+}
+
+func (s *Store) LoadState(ctx context.Context, id string) (state core.RuntimeState, err error) {
+	var raw []byte
+	err = s.readRow(ctx, "SELECT state FROM astral_core.sessions WHERE namespace_key=$2 AND id=$1", []any{id, s.key}, []any{&raw}, func(tx scopedTx) error {
 		state, err = readState(ctx, tx, id, raw)
 		return err
 	})
@@ -36,21 +56,18 @@ func (s *Store) LoadState(ctx context.Context, id string) (state core.RuntimeSta
 }
 func (s *Store) LookupCommit(ctx context.Context, id, key string) (r core.Receipt, err error) {
 	r.CommitID = key
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT c.version,c.digest,c.first_seq,c.last_seq,s.version
-			FROM receipts c JOIN sessions s ON c.session_id=s.id WHERE c.session_id=$1 AND c.id=$2`, id, key).Scan(&r.Version, &r.Digest, &r.FirstSequence, &r.LastSequence, &r.CurrentVersion)
-	})
+	err = s.readRow(ctx, `SELECT c.version,c.digest,c.first_seq,c.last_seq,s.version
+		FROM astral_core.receipts c JOIN astral_core.sessions s ON s.namespace_key=c.namespace_key AND c.session_id=s.id
+		WHERE c.namespace_key=$1 AND c.session_id=$2 AND c.id=$3`,
+		[]any{s.key, id, key}, []any{&r.Version, &r.Digest, &r.FirstSequence, &r.LastSequence, &r.CurrentVersion}, nil)
 	return
 }
 func (s *Store) LookupInput(ctx context.Context, id, key string) (r core.InputReceipt, err error) {
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		var raw []byte
-		var accepted string
-		if err := tx.QueryRow(ctx, `SELECT e.payload,i.accepted_at,i.state,i.entry_id
-			FROM inputs i JOIN sessions s ON s.id=i.session_id LEFT JOIN entries e ON e.rollout=s.rollout AND e.id=i.queue_id
-			WHERE i.session_id=$1 AND i.id=$2`, id, key).Scan(&raw, &accepted, &r.State, &r.EntryID); err != nil {
-			return err
-		}
+	var raw []byte
+	var accepted string
+	err = s.readRow(ctx, `SELECT e.payload,i.accepted_at,i.state,i.entry_id
+			FROM astral_core.inputs i JOIN astral_core.sessions s ON s.namespace_key=i.namespace_key AND s.id=i.session_id LEFT JOIN astral_core.entries e ON e.namespace_key=s.namespace_key AND e.rollout=s.rollout AND e.id=i.queue_id
+			WHERE i.namespace_key=$3 AND i.session_id=$1 AND i.id=$2`, []any{id, key, s.key}, []any{&raw, &accepted, &r.State, &r.EntryID}, func(tx scopedTx) error {
 		var e core.Entry
 		if err := readValue(ctx, tx, raw, entry12, &e); err != nil {
 			return err
@@ -66,11 +83,8 @@ func (s *Store) LookupInput(ctx context.Context, id, key string) (r core.InputRe
 }
 
 func (s *Store) GetAttempt(ctx context.Context, id, key string) (a core.ModelAttempt, err error) {
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		var raw []byte
-		if err := tx.QueryRow(ctx, "SELECT payload FROM attempts WHERE session_id=$1 AND id=$2", id, key).Scan(&raw); err != nil {
-			return err
-		}
+	var raw []byte
+	err = s.readRow(ctx, "SELECT payload FROM astral_core.attempts WHERE namespace_key=$3 AND session_id=$1 AND id=$2", []any{id, key, s.key}, []any{&raw}, func(tx scopedTx) error {
 		if err := readValue(ctx, tx, raw, attempt12, &a); err != nil {
 			return err
 		}
@@ -111,7 +125,7 @@ func (q *pageQuery) cursor(raw string) error {
 
 // Size selection happens on the database side before transferring bytea.
 // NULL signals an item beyond either limit, including an oversized first row.
-func (q pageQuery) selectPage(ctx context.Context, tx pgx.Tx, limit, maxBytes int) ([]packed12, bool, error) {
+func (s *Store) readPage(ctx context.Context, q pageQuery, limit, maxBytes int, consume func([]packed12, bool, map[string][]byte) error) error {
 	limit, maxBytes = core.PageLimits(limit, maxBytes)
 	order := " ASC"
 	if q.reverse {
@@ -119,71 +133,75 @@ func (q pageQuery) selectPage(ctx context.Context, tx pgx.Tx, limit, maxBytes in
 	}
 	q.args["limit"] = int64(min(limit, math.MaxInt-1) + 1)
 	q.args["budget"] = int64(maxBytes)
+	q.args["namespace"] = s.key
 	stmt := `WITH candidates AS (` + q.sql + ` ORDER BY seq` + order + ` LIMIT @limit),
 	bounded AS (SELECT payload,projection,seq,
 		sum(logical_size) OVER w <= @budget::bigint AND row_number() OVER w < @limit AS fits
 		FROM candidates WINDOW w AS (ORDER BY seq` + order + `))
 	SELECT CASE WHEN fits THEN payload END, CASE WHEN fits THEN projection END, fits
 	FROM bounded ORDER BY seq` + order
-	rows, err := tx.Query(ctx, stmt, q.args)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	more := false
+	b := s.begin(pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	var packs []packed12
-	for rows.Next() {
-		var payload, projection []byte
-		var fits bool
-		if err = rows.Scan(&payload, &projection, &fits); err != nil {
-			return nil, false, err
-		}
-		if !fits {
-			if len(packs) == 0 {
-				return nil, false, core.ErrBudget
+	more := false
+	b.Queue(stmt, q.args).Query(func(rows pgx.Rows) error {
+		for rows.Next() {
+			var payload, projection []byte
+			var fits bool
+			if err := rows.Scan(&payload, &projection, &fits); err != nil {
+				return err
 			}
-			more = true
-			break
-		}
-		p, err := unpack(payload)
-		if err != nil {
-			return nil, false, err
-		}
-		var branch packed12
-		if projection != nil {
-			branch, err = unpack(projection)
+			if !fits {
+				if len(packs) == 0 {
+					return core.ErrBudget
+				}
+				more = true
+				break
+			}
+			p, err := unpack(payload)
 			if err != nil {
-				return nil, false, err
+				return err
+			}
+			var branch packed12
+			if projection != nil {
+				branch, err = unpack(projection)
+				if err != nil {
+					return err
+				}
+			}
+			packs = append(packs, p, branch)
+		}
+
+		return rows.Err()
+	})
+	return s.transaction(ctx, b, func(tx scopedTx) error {
+		if len(packs) == 0 {
+			if q.path {
+				return core.ErrNotFound
+			}
+			table := "astral_core.rollouts"
+			if q.session {
+				table = "astral_core.sessions"
+			}
+			var present bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM "+table+" WHERE namespace_key=$2 AND id=$1)", q.args["id"], tx.key).Scan(&present); err != nil {
+				return err
+			}
+			if !present {
+				return core.ErrNotFound
 			}
 		}
-		packs = append(packs, p, branch)
-	}
-	rows.Close()
-	if err = rows.Err(); err != nil {
-		return nil, false, err
-	}
-	if len(packs) == 0 {
-		if q.path {
-			return nil, false, core.ErrNotFound
+
+		blobs, err := hydrate(ctx, tx, packs)
+		if err != nil {
+			return err
 		}
-		table := "rollouts"
-		if q.session {
-			table = "sessions"
-		}
-		var present bool
-		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM "+table+" WHERE id=$1)", q.args["id"]).Scan(&present); err != nil {
-			return nil, false, err
-		}
-		if !present {
-			return nil, false, core.ErrNotFound
-		}
-	}
-	return packs, more, nil
+		return consume(packs, more, blobs)
+	})
 }
 
 func (s *Store) ScanAttempts(ctx context.Context, id string, q core.AttemptQuery) (page core.AttemptPage, err error) {
 	query := pageQuery{sql: `SELECT payload,NULL::bytea AS projection,logical_size,seq FROM
-		(SELECT *,version AS seq FROM attempts WHERE session_id=@id) a WHERE true`, args: pgx.NamedArgs{"id": id}, session: true, reverse: q.Reverse}
+		(SELECT *,version AS seq FROM astral_core.attempts WHERE namespace_key=@namespace AND session_id=@id) a WHERE true`, args: pgx.NamedArgs{"id": id}, session: true, reverse: q.Reverse}
 	if q.Purpose != "" {
 		query.sql += " AND purpose=@purpose"
 		query.args["purpose"] = q.Purpose
@@ -191,15 +209,7 @@ func (s *Store) ScanAttempts(ctx context.Context, id string, q core.AttemptQuery
 	if err = query.cursor(q.Cursor); err != nil {
 		return
 	}
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		packs, more, err := query.selectPage(ctx, tx, q.Limit, q.MaxBytes)
-		if err != nil {
-			return err
-		}
-		blobs, err := hydrate(ctx, tx, packs)
-		if err != nil {
-			return err
-		}
+	err = s.readPage(ctx, query, q.Limit, q.MaxBytes, func(packs []packed12, more bool, blobs map[string][]byte) error {
 		for i := 0; i < len(packs); i += 2 {
 			var a core.ModelAttempt
 			if _, err = decode(packs[i], attempt12, blobs, &a); err != nil || a.SessionID != id {
@@ -219,12 +229,9 @@ func (s *Store) Get(ctx context.Context, id, key string) (core.Record, error) {
 	r, _, err := s.GetSized(ctx, id, key)
 	return r, err
 }
-func readRecord(ctx context.Context, tx pgx.Tx, id, key string) (core.Record, int, error) {
-	var payload, projection []byte
+
+func readRecord(ctx context.Context, tx scopedTx, payload, projection []byte) (core.Record, int, error) {
 	var r core.Record
-	if err := tx.QueryRow(ctx, `SELECT payload,projection FROM entries WHERE rollout=$1 AND id=$2`, id, key).Scan(&payload, &projection); err != nil {
-		return r, 0, err
-	}
 	p, err := unpack(payload)
 	if err != nil {
 		return r, 0, err
@@ -254,23 +261,16 @@ func decodeRecord(p, branch packed12, blobs map[string][]byte) (core.Record, int
 
 // GetSized reports the encoded Entry bytes, excluding its branch projection.
 func (s *Store) GetSized(ctx context.Context, id, key string) (r core.Record, n int, err error) {
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		r, n, err = readRecord(ctx, tx, id, key)
+	var payload, projection []byte
+	err = s.readRow(ctx, `SELECT payload,projection FROM astral_core.entries WHERE namespace_key=$1 AND rollout=$2 AND id=$3`, []any{s.key, id, key}, []any{&payload, &projection}, func(tx scopedTx) error {
+		r, n, err = readRecord(ctx, tx, payload, projection)
 		return err
 	})
 	return
 }
 
 func (s *Store) scanRecords(ctx context.Context, q pageQuery, limit, maxBytes int) (page core.Page, n int, err error) {
-	err = s.read(ctx, func(tx pgx.Tx) error {
-		packs, more, err := q.selectPage(ctx, tx, limit, maxBytes)
-		if err != nil {
-			return err
-		}
-		blobs, err := hydrate(ctx, tx, packs)
-		if err != nil {
-			return err
-		}
+	err = s.readPage(ctx, q, limit, maxBytes, func(packs []packed12, more bool, blobs map[string][]byte) error {
 		for i := 0; i < len(packs); i += 2 {
 			r, size, err := decodeRecord(packs[i], packs[i+1], blobs)
 			if err != nil {
@@ -300,7 +300,7 @@ func (s *Store) Scan(ctx context.Context, id string, q core.Query) (core.Page, e
 // ScanSized reports the total encoded Entry bytes, excluding projections.
 // StopID is inclusive. The path always walks from child to ancestor.
 func (s *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Page, int, error) {
-	query := pageQuery{sql: "SELECT payload, projection, logical_size, seq FROM entries WHERE rollout=@id", args: pgx.NamedArgs{"id": id}, reverse: q.Reverse}
+	query := pageQuery{sql: "SELECT payload, projection, logical_size, seq FROM astral_core.entries WHERE namespace_key=@namespace AND rollout=@id", args: pgx.NamedArgs{"id": id}, reverse: q.Reverse}
 	if q.PathHead != "" {
 		query.path, query.reverse = true, true
 		head := q.PathHead
@@ -308,16 +308,20 @@ func (s *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Pa
 			head = q.Cursor
 		}
 		query.args["head"], query.args["stop"] = head, q.StopID
-		// Keep the parent lookup parameterized. A cached plan made on a
-		// small rollout can otherwise rescan its entire history per hop.
+		// Seek by the ordered primary key, then require an exact match.
+		// Equality alone can choose a sibling index which scans the entire
+		// rollout per ancestor when the planner has not seen its growth.
 		query.sql = `WITH RECURSIVE chain AS (
-			SELECT id,parent,seq,1::bigint AS depth FROM entries WHERE rollout=@id AND id=@head AND projection IS NOT NULL
+			SELECT e.*,1::bigint AS depth FROM (
+				SELECT id,parent,seq,payload,projection,logical_size FROM astral_core.entries
+				WHERE namespace_key=@namespace AND rollout=@id AND id>=@head ORDER BY id LIMIT 1
+			) e WHERE e.id=@head AND e.projection IS NOT NULL
 			UNION ALL
-			SELECT e.id,e.parent,e.seq,c.depth+1 FROM chain c
-			CROSS JOIN LATERAL (SELECT id,parent,seq FROM entries WHERE rollout=@id AND id=c.parent AND projection IS NOT NULL LIMIT 1) e
-			WHERE c.id<>@stop AND c.depth<@limit::bigint AND e.seq<c.seq
-		) SELECT e.payload,e.projection,e.logical_size,e.seq FROM chain c
-			CROSS JOIN LATERAL (SELECT payload,projection,logical_size,seq FROM entries WHERE rollout=@id AND id=c.id LIMIT 1) e`
+			SELECT e.*,c.depth+1 FROM chain c CROSS JOIN LATERAL (
+				SELECT id,parent,seq,payload,projection,logical_size FROM astral_core.entries
+				WHERE namespace_key=@namespace AND rollout=@id AND id>=c.parent ORDER BY id LIMIT 1
+			) e WHERE c.id<>@stop AND c.depth<@limit::bigint AND e.id=c.parent AND e.projection IS NOT NULL AND e.seq<c.seq
+		) SELECT payload,projection,logical_size,seq FROM chain`
 	} else {
 		if q.SessionID != "" {
 			query.sql += " AND writer=@writer"
@@ -332,7 +336,7 @@ func (s *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Pa
 			query.args["kind"] = string(q.Kind)
 		}
 		if q.Reference != "" {
-			query.sql += " AND reference=@reference"
+			query.sql += " AND reference<>'' AND reference=@reference"
 			query.args["reference"] = q.Reference
 		}
 		if q.HistoryOnly {
@@ -347,8 +351,8 @@ func (s *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Pa
 
 func (s *Store) Pending(ctx context.Context, id string, q core.PendingQuery) (core.Page, error) {
 	query := pageQuery{sql: `SELECT e.payload,NULL::bytea AS projection,e.logical_size,p.seq
-		FROM pending p JOIN sessions s ON s.id=p.session_id JOIN entries e ON e.rollout=s.rollout AND e.id=p.entry_id
-		WHERE p.session_id=@id`, args: pgx.NamedArgs{"id": id}, session: true}
+		FROM astral_core.pending p JOIN astral_core.sessions s ON s.namespace_key=p.namespace_key AND s.id=p.session_id JOIN astral_core.entries e ON e.namespace_key=s.namespace_key AND e.rollout=s.rollout AND e.id=p.entry_id
+		WHERE p.namespace_key=@namespace AND p.session_id=@id`, args: pgx.NamedArgs{"id": id}, session: true}
 	if q.Kind != "" {
 		query.sql += " AND p.kind=@kind"
 		query.args["kind"] = string(q.Kind)

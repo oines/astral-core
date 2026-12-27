@@ -48,12 +48,12 @@ func (c *changes) remove(hashes []string) {
 // sorted order, including the last reference on deletion. Concurrent first
 // writers of a missing key converge via ON CONFLICT. Repairs and failed
 // transactions cannot expose references separately from their bytes.
-func (c *changes) apply(ctx context.Context, tx pgx.Tx) error {
+func (c *changes) apply(ctx context.Context, tx scopedTx, b *pgx.Batch) error {
 	keys := slices.Sorted(maps.Keys(c.delta))
 	if len(keys) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, "SELECT hash,refs FROM payloads WHERE hash=ANY($1) ORDER BY hash FOR UPDATE", keys)
+	rows, err := tx.Query(ctx, "SELECT hash,refs FROM astral_core.payloads WHERE namespace_key=$2 AND hash=ANY($1) ORDER BY hash FOR UPDATE", keys, tx.key)
 	if err != nil {
 		return err
 	}
@@ -81,12 +81,11 @@ func (c *changes) apply(ctx context.Context, tx pgx.Tx) error {
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	var b pgx.Batch
 	if len(remove) > 0 {
-		b.Queue("DELETE FROM payloads WHERE hash=ANY($1)", remove)
+		b.Queue("DELETE FROM astral_core.payloads WHERE namespace_key=$2 AND hash=ANY($1)", remove, tx.key)
 	}
 	if len(update) > 0 {
-		b.Queue("UPDATE payloads p SET refs=c.n FROM unnest($1::text[],$2::bigint[]) c(hash,n) WHERE p.hash=c.hash", update, counts)
+		b.Queue("UPDATE astral_core.payloads p SET refs=c.n FROM unnest($1::text[],$2::bigint[]) c(hash,n) WHERE p.namespace_key=$3 AND p.hash=c.hash", update, counts, tx.key)
 	}
 	for _, hash := range keys {
 		if n, missing := c.delta[hash]; missing {
@@ -94,17 +93,14 @@ func (c *changes) apply(ctx context.Context, tx pgx.Tx) error {
 			if n <= 0 || len(data) == 0 {
 				return core.ErrCorrupt
 			}
-			b.Queue("INSERT INTO payloads(hash,refs,data) VALUES($1,$2,$3) ON CONFLICT(hash) DO UPDATE SET refs=payloads.refs+EXCLUDED.refs", hash, n, data)
+			b.Queue("INSERT INTO astral_core.payloads(namespace_key,hash,refs,data) VALUES($4,$1,$2,$3) ON CONFLICT(namespace_key,hash) DO UPDATE SET refs=payloads.refs+EXCLUDED.refs", hash, n, data, tx.key)
 		}
 	}
-	if b.Len() == 0 {
-		return nil
-	}
-	return tx.SendBatch(ctx, &b).Close()
+	return nil
 }
 
 // Decode a whole logical page with a single payload lookup in the same snapshot.
-func hydrate(ctx context.Context, tx pgx.Tx, packs []packed12) (map[string][]byte, error) {
+func hydrate(ctx context.Context, tx scopedTx, packs []packed12) (map[string][]byte, error) {
 	blobs := map[string][]byte{}
 	var keys []string
 	for i := range packs {
@@ -118,29 +114,30 @@ func hydrate(ctx context.Context, tx pgx.Tx, packs []packed12) (map[string][]byt
 	if len(keys) == 0 {
 		return blobs, nil
 	}
-	rows, err := tx.Query(ctx, "SELECT hash,data FROM payloads WHERE hash=ANY($1)", keys)
+	rows, err := tx.Query(ctx, "SELECT hash,data FROM astral_core.payloads WHERE namespace_key=$2 AND hash=ANY($1)", keys, tx.key)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	found := 0
 	for rows.Next() {
 		var hash string
 		var data []byte
 		if err = rows.Scan(&hash, &data); err != nil {
 			return nil, err
 		}
-		if hash12(data) != hash {
-			return nil, core.ErrCorrupt
+		if hash12(data) == hash {
+			blobs[hash] = data
 		}
-		blobs[hash] = data
-		found++
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if found != len(keys) {
-		return nil, core.ErrCorrupt
+	// decode12 rejects missing hashes per owner. A corrupt directory row
+	// must not invalidate another session in the same metadata page.
+	for _, hash := range keys {
+		if blobs[hash] == nil {
+			delete(blobs, hash)
+		}
 	}
 	return blobs, nil
 }
@@ -161,7 +158,7 @@ func decode(p packed12, shape *field12, blobs map[string][]byte, target any) (in
 	return len(raw), nil
 }
 
-func readValue(ctx context.Context, tx pgx.Tx, raw []byte, shape *field12, value any) error {
+func readValue(ctx context.Context, tx scopedTx, raw []byte, shape *field12, value any) error {
 	p, err := unpack(raw)
 	if err != nil {
 		return err

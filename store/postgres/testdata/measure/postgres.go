@@ -54,6 +54,7 @@ func init() {
 		}
 		db := stdlib.OpenDB(*cfg)
 		db.SetMaxOpenConns(1)
+		check(postgres.Initialize(ctx, db))
 		st, err := postgres.Open(ctx, db, dir)
 		check(err)
 		var backend, writer, walwriter, checkpointer int
@@ -62,13 +63,17 @@ func init() {
 		check(db.QueryRow("SELECT pg_current_wal_insert_lsn()::text").Scan(&start))
 		return run{store: st, dbPIDs: []int{backend, writer, walwriter, checkpointer}, wire: func() wire { return wire{socket.sent.Load(), socket.received.Load(), socket.flights.Load()} }, sizes: func() size {
 			var n size
-			check(db.QueryRow(`SELECT (SELECT sum(pg_total_relation_size(oid))::bigint FROM pg_class WHERE relnamespace=to_regnamespace($1) AND relkind='r'),
-				pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$2::pg_lsn)::bigint,count(*),coalesce(sum(refs),0)::bigint FROM `+st.Schema()+`.payloads`, st.Schema(), start).Scan(&n.Data, &n.WAL, &n.Payloads, &n.References))
+			tx, err := db.BeginTx(ctx, nil)
+			check(err)
+			_, err = tx.ExecContext(ctx, `SELECT set_config('astral.namespace_key',encode(sha256(convert_to($1::text,'UTF8')),'hex'),true)`, dir)
+			check(err)
+			check(tx.QueryRow(`SELECT (SELECT sum(pg_total_relation_size(oid))::bigint FROM pg_class WHERE relnamespace=to_regnamespace($1) AND relkind='r'),
+				pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$2::pg_lsn)::bigint,count(*),coalesce(sum(refs),0)::bigint FROM astral_core.payloads WHERE namespace_key=sha256(convert_to($3::text,'UTF8'))`, "astral_core", start, dir).Scan(&n.Data, &n.WAL, &n.Payloads, &n.References))
+			check(tx.Commit())
 			return n
 		}, close: func() {
 			check(st.Close())
-			_, err := db.Exec("DROP SCHEMA " + st.Schema() + " CASCADE")
-			check(err)
+			check(postgres.DeleteNamespace(ctx, db, dir))
 			check(db.Close())
 		}}
 	}

@@ -1,5 +1,5 @@
 // Package postgres implements the durable Astral Store on a host-owned
-// database/sql pool using pgx/v5/stdlib. Each namespace owns a distinct schema.
+// database/sql pool using pgx/v5/stdlib. Namespace handles share a fixed schema.
 // Use a trusted database role. A namespace is a storage boundary, not a grant.
 package postgres
 
@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,11 +24,12 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Store struct {
 	pool   *sql.DB
-	schema string
+	key    []byte
+	hexKey string
 	closed atomic.Bool
 }
 
@@ -36,57 +39,121 @@ var (
 	_ core.BranchDeleter  = (*Store)(nil)
 )
 
-func schemaName(namespace string) string {
-	sum := sha256.Sum256([]byte(namespace))
-	return fmt.Sprintf("astral_core_%x", sum[:24])
+// Initialize installs the shared tables once, using deployment credentials.
+// Concurrent deploys serialize here. Runtime roles need no DDL permissions.
+func Initialize(ctx context.Context, pool *sql.DB) error {
+	if pool == nil {
+		return core.ErrInvalid
+	}
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := install(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// Open initializes a new namespace atomically or checks the existing format.
-// The host owns pool and must close it after all users have stopped.
+func install(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('astral_core',0))"); err != nil {
+		return err
+	}
+	var exists, legacy bool
+	if err := tx.QueryRowContext(ctx, `SELECT to_regnamespace('astral_core') IS NOT NULL,
+		EXISTS(SELECT FROM pg_namespace WHERE nspname ~ '^astral_core_[0-9a-f]{48}$')`).Scan(&exists, &legacy); err != nil {
+		return err
+	}
+	if legacy {
+		return fmt.Errorf("%w: found pre-release per-namespace PostgreSQL schemas, migrate their contents before initializing shared tables", core.ErrUnsupportedFormat)
+	}
+	if !exists {
+		if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO astral_core.format(schema_version,format_version) VALUES ($1,$2)", schemaVersion, core.FormatVersion); err != nil {
+			return err
+		}
+	} else if err := checkFormat(ctx, tx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func checkFormat(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var version, format int
+	if err := db.QueryRowContext(ctx, "SELECT schema_version,format_version FROM astral_core.format").Scan(&version, &format); err != nil {
+		return err
+	}
+	if version != schemaVersion || !core.SupportsFormat(format) {
+		return core.ErrUnsupportedFormat
+	}
+	return nil
+}
+
+// Open binds one trusted namespace for the lifetime of a handle. The caller
+// must authorize that choice and own the pgx/v5/stdlib database pool.
 func Open(ctx context.Context, pool *sql.DB, namespace string) (*Store, error) {
-	if pool == nil || strings.TrimSpace(namespace) == "" {
+	if pool == nil || strings.TrimSpace(namespace) == "" || !utf8.ValidString(namespace) || strings.IndexByte(namespace, 0) >= 0 {
 		return nil, core.ErrInvalid
 	}
-	s := &Store{pool: pool, schema: schemaName(namespace)}
-	err := s.write(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", s.schema); err != nil {
-			return err
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", s.schema).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := tx.Exec(ctx, "CREATE SCHEMA "+s.schema); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, schemaSQL); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, "INSERT INTO format VALUES ($1,$2)", schemaVersion, core.FormatVersion)
-			return err
-		}
-		var version, format int
-		if err := tx.QueryRow(ctx, "SELECT schema_version,format_version FROM format").Scan(&version, &format); err != nil {
-			return err
-		}
-		if version != schemaVersion || !core.SupportsFormat(format) {
-			return core.ErrUnsupportedFormat
-		}
-		return nil
-	})
-	if err != nil {
+	if err := checkFormat(ctx, pool); err != nil {
 		return nil, err
 	}
-	return s, nil
+	key := sha256.Sum256([]byte(namespace))
+	return &Store{pool: pool, key: key[:], hexKey: hex.EncodeToString(key[:])}, nil
+}
+
+// DeleteNamespace permanently removes all history for a namespace. Stop all
+// its users first. The operation is atomic and safe to retry.
+func DeleteNamespace(ctx context.Context, pool *sql.DB, namespace string) error {
+	s, err := Open(ctx, pool, namespace)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.write(ctx, func(tx scopedTx) error {
+		var batch pgx.Batch
+		batch.Queue("DELETE FROM astral_core.rollouts WHERE namespace_key=$1", tx.key)
+		batch.Queue("DELETE FROM astral_core.payloads WHERE namespace_key=$1", tx.key)
+		return tx.finish(ctx, &batch)
+	})
+}
+
+type scopedTx struct {
+	pgx.Tx
+	key []byte
 }
 
 // Close prevents further operations on this handle without closing the pool.
 func (s *Store) Close() error { s.closed.Store(true); return nil }
 
-// Raw borrows a pgx connection for exactly one transaction. The local path
-// cannot leak through the shared pool. Explicit pg_temp last prevents shadowing.
-func (s *Store) transaction(ctx context.Context, mode string, fn func(pgx.Tx) error) error {
+// Commit is sent with the final writes only after all client validation.
+// On any error before confirmation the caller still reconciles by receipt.
+func (tx scopedTx) finish(ctx context.Context, b *pgx.Batch) error {
+	b.Queue("COMMIT").Exec(func(tag pgconn.CommandTag) error {
+		if tag.String() != "COMMIT" {
+			return pgx.ErrTxCommitRollback
+		}
+		return nil
+	})
+	return tx.SendBatch(ctx, b).Close()
+}
+
+// Batch.BeginTx keeps the first snapshot or lock query in the same round
+// trip as BEGIN. All queries use fixed, qualified names because pgx can
+// prepare them before any statements in the batch have been executed.
+func (s *Store) begin(opts pgx.TxOptions) *pgx.Batch {
+	b := new(pgx.Batch)
+	b.BeginTx(opts)
+	b.Queue("SELECT set_config('astral.namespace_key',$1,true)", s.hexKey)
+	return b
+}
+
+func (s *Store) transaction(ctx context.Context, b *pgx.Batch, fn func(scopedTx) error) error {
 	if s.closed.Load() {
 		return core.ErrClosed
 	}
@@ -100,9 +167,23 @@ func (s *Store) transaction(ctx context.Context, mode string, fn func(pgx.Tx) er
 		if !ok {
 			return fmt.Errorf("%w: postgres requires pgx/v5/stdlib", core.ErrInvalid)
 		}
-		// Begin and select this transaction's namespace in one round trip.
-		begin := "BEGIN ISOLATION LEVEL " + mode + "; SET LOCAL search_path = " + s.schema + ", pg_temp"
-		return pgx.BeginTxFunc(ctx, conn.Conn(), pgx.TxOptions{BeginQuery: begin}, fn)
+		result := conn.Conn().SendBatch(ctx, b)
+		tx := result.Tx()
+		defer func() {
+			if conn.Conn().PgConn().TxStatus() != 'I' {
+				_ = tx.Rollback(ctx)
+			}
+		}()
+		if err := result.Close(); err != nil {
+			return err
+		}
+		if err := fn(scopedTx{tx, s.key}); err != nil {
+			return err
+		}
+		if conn.Conn().PgConn().TxStatus() == 'I' {
+			return nil
+		}
+		return tx.Commit(ctx)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.ErrNotFound
@@ -122,12 +203,6 @@ func (s *Store) transaction(ctx context.Context, mode string, fn func(pgx.Tx) er
 	return err
 }
 
-func (s *Store) read(ctx context.Context, fn func(pgx.Tx) error) error {
-	return s.transaction(ctx, "REPEATABLE READ READ ONLY", fn)
+func (s *Store) write(ctx context.Context, fn func(scopedTx) error) error {
+	return s.transaction(ctx, s.begin(pgx.TxOptions{IsoLevel: pgx.ReadCommitted}), fn)
 }
-func (s *Store) write(ctx context.Context, fn func(pgx.Tx) error) error {
-	return s.transaction(ctx, "READ COMMITTED", fn)
-}
-
-// Schema reports the physical schema for host-owned monitoring and maintenance.
-func (s *Store) Schema() string { return s.schema }
