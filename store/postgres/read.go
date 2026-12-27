@@ -308,12 +308,16 @@ func (s *Store) ScanSized(ctx context.Context, id string, q core.Query) (core.Pa
 			head = q.Cursor
 		}
 		query.args["head"], query.args["stop"] = head, q.StopID
+		// Keep the parent lookup parameterized. A cached plan made on a
+		// small rollout can otherwise rescan its entire history per hop.
 		query.sql = `WITH RECURSIVE chain AS (
 			SELECT id,parent,seq,1::bigint AS depth FROM entries WHERE rollout=@id AND id=@head AND projection IS NOT NULL
 			UNION ALL
-			SELECT e.id,e.parent,e.seq,c.depth+1 FROM chain c JOIN entries e ON e.rollout=@id AND e.id=c.parent
-			WHERE c.id<>@stop AND c.depth<@limit::bigint AND e.seq<c.seq AND e.projection IS NOT NULL
-		) SELECT e.payload,e.projection,e.logical_size,e.seq FROM chain c JOIN entries e ON e.rollout=@id AND e.id=c.id`
+			SELECT e.id,e.parent,e.seq,c.depth+1 FROM chain c
+			CROSS JOIN LATERAL (SELECT id,parent,seq FROM entries WHERE rollout=@id AND id=c.parent AND projection IS NOT NULL LIMIT 1) e
+			WHERE c.id<>@stop AND c.depth<@limit::bigint AND e.seq<c.seq
+		) SELECT e.payload,e.projection,e.logical_size,e.seq FROM chain c
+			CROSS JOIN LATERAL (SELECT payload,projection,logical_size,seq FROM entries WHERE rollout=@id AND id=c.id LIMIT 1) e`
 	} else {
 		if q.SessionID != "" {
 			query.sql += " AND writer=@writer"
@@ -358,7 +362,7 @@ func (s *Store) Pending(ctx context.Context, id string, q core.PendingQuery) (co
 		query.args["queued"] = string(core.EntryInputQueued)
 		query.args["key"] = q.InputID
 	}
-	query.sql = "SELECT * FROM (" + query.sql + ") queue"
+	query.sql = "SELECT * FROM (" + query.sql + ") queue WHERE true"
 	if err := query.cursor(q.Cursor); err != nil {
 		return core.Page{}, err
 	}

@@ -18,6 +18,8 @@ type Plan struct {
 	Entire    bool
 	Entries   map[string]bool
 	Sessions  map[string]bool
+	// Set only when materializing an immutable record's dependency list.
+	links *[]string
 }
 
 func Validate(request core.BranchDeleteRequest) error {
@@ -113,102 +115,86 @@ func (p Plan) Result() core.BranchDeleteResult {
 
 func (p Plan) References(ids ...string) error {
 	for _, id := range ids {
-		if id != "" && p.Entries[id] {
+		if id == "" {
+			continue
+		}
+		if p.links != nil {
+			*p.links = append(*p.links, id)
+			continue
+		}
+		if p.Entries[id] {
 			return fmt.Errorf("%w: surviving data references branch entry %s", core.ErrConflict, id)
 		}
 	}
 	return nil
 }
 
-type references func(...string) error
-
-func (p references) projection(value core.Projection) error {
-	if err := p(value.HeadID, value.ConfigurationID, value.CompactionID, value.ThroughID, value.LastMessageID, value.BatchConfigurationID); err != nil {
+func (p Plan) Projection(value core.Projection) error {
+	if err := p.References(value.HeadID, value.ConfigurationID, value.CompactionID, value.ThroughID, value.LastMessageID, value.BatchConfigurationID); err != nil {
 		return err
 	}
 	for _, id := range value.ToolEntries {
-		if err := p(id); err != nil {
+		if err := p.References(id); err != nil {
 			return err
 		}
 	}
 	for _, tool := range value.Unresolved {
-		if err := p(tool.Invocation.AssistantID); err != nil {
+		if err := p.References(tool.Invocation.AssistantID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p references) entry(entry core.Entry) error {
-	if err := p(entry.ParentID); err != nil {
+func (p Plan) Entry(entry core.Entry) error {
+	if err := p.References(entry.ParentID); err != nil {
 		return err
 	}
 	if entry.Created != nil {
-		if err := p(entry.Created.ForkEntryID); err != nil {
+		if err := p.References(entry.Created.ForkEntryID); err != nil {
 			return err
 		}
 		if entry.Created.Projection != nil {
-			if err := p.projection(*entry.Created.Projection); err != nil {
+			if err := p.Projection(*entry.Created.Projection); err != nil {
 				return err
 			}
 		}
 	}
 	if entry.Generation != nil {
-		if err := p(entry.Generation.ConfigurationID); err != nil {
+		if err := p.References(entry.Generation.ConfigurationID); err != nil {
 			return err
 		}
 	}
 	if entry.Compaction != nil {
-		if err := p(entry.Compaction.ThroughID); err != nil {
+		if err := p.References(entry.Compaction.ThroughID); err != nil {
 			return err
 		}
 	}
 	if entry.Tool != nil {
-		return p(entry.Tool.Invocation.AssistantID)
+		return p.References(entry.Tool.Invocation.AssistantID)
 	}
 	return nil
-}
-
-func (p references) record(record core.Record) error {
-	if err := p.entry(record.Entry); err != nil {
-		return err
-	}
-	if record.Projection != nil {
-		return p.projection(*record.Projection)
-	}
-	return nil
-}
-
-// These IDs are the complete set of immutable dependencies inspected by
-// Record. Indexed stores can persist them at write time and avoid re-reading
-// surviving conversation bodies while planning a deletion.
-func RecordLinks(record core.Record) []string {
-	ids := []string{}
-	collect := references(func(values ...string) error {
-		for _, id := range values {
-			if id != "" {
-				ids = append(ids, id)
-			}
-		}
-		return nil
-	})
-	_ = collect.record(record)
-	return ids
 }
 
 func (p Plan) Record(record core.Record) error {
-	return references(p.References).record(record)
+	if err := p.Entry(record.Entry); err != nil {
+		return err
+	}
+	if record.Projection != nil {
+		return p.Projection(*record.Projection)
+	}
+	return nil
 }
 
 func (p Plan) State(state core.RuntimeState) error {
-	if err := references(p.References).projection(state.Branch); err != nil {
+	if err := p.Projection(state.Branch); err != nil {
 		return err
 	}
 	if err := p.References(state.Creation.ForkEntryID); err != nil {
 		return err
 	}
 	if state.Creation.Projection != nil {
-		if err := references(p.References).projection(*state.Creation.Projection); err != nil {
+		if err := p.Projection(*state.Creation.Projection); err != nil {
 			return err
 		}
 	}
@@ -218,7 +204,7 @@ func (p Plan) State(state core.RuntimeState) error {
 				if err := p.References(entry.ID); err != nil {
 					return err
 				}
-				if err := references(p.References).entry(*entry); err != nil {
+				if err := p.Entry(*entry); err != nil {
 					return err
 				}
 			}
@@ -227,16 +213,28 @@ func (p Plan) State(state core.RuntimeState) error {
 	return nil
 }
 
-func AttemptLinks(attempt core.ModelAttempt, rollout string) []string {
-	ids := []string{}
-	if attempt.Input.RolloutID == rollout {
-		ids = append(ids, attempt.Input.HeadID, attempt.Input.ConfigurationID)
-	}
-	if attempt.Outcome != nil && attempt.Outcome.EntryID != "" {
-		ids = append(ids, attempt.Outcome.EntryID)
-	}
-	return ids
-}
 func (p Plan) Attempt(attempt core.ModelAttempt) error {
-	return p.References(AttemptLinks(attempt, p.RolloutID)...)
+	if attempt.Input.RolloutID == p.RolloutID {
+		if err := p.References(attempt.Input.HeadID, attempt.Input.ConfigurationID); err != nil {
+			return err
+		}
+	}
+	if attempt.Outcome != nil {
+		return p.References(attempt.Outcome.EntryID)
+	}
+	return nil
+}
+
+// RecordLinks and AttemptLinks persist exactly the same dependencies checked
+// by a deletion plan. A nil Entries set cannot reject a dependency.
+func RecordLinks(record core.Record) []string {
+	links := []string{}
+	_ = (Plan{links: &links}).Record(record)
+	return links
+}
+
+func AttemptLinks(attempt core.ModelAttempt, rollout string) []string {
+	links := []string{}
+	_ = (Plan{RolloutID: rollout, links: &links}).Attempt(attempt)
+	return links
 }

@@ -82,7 +82,7 @@ func (s *Store) Fork(ctx context.Context, r core.ForkRequest) (state core.Runtim
 			if err = changes.count(ctx, tx, `WITH RECURSIVE path AS (
 				SELECT id,parent,seq FROM entries WHERE rollout=$1 AND id=$2
 				UNION ALL
-				SELECT e.id,e.parent,e.seq FROM path p JOIN entries e ON e.rollout=$1 AND e.id=p.parent AND e.seq<p.seq
+				SELECT e.id,e.parent,e.seq FROM path p CROSS JOIN LATERAL (SELECT id,parent,seq FROM entries WHERE rollout=$1 AND id=p.parent AND seq<p.seq LIMIT 1) e
 			), copied AS (
 				INSERT INTO entries(rollout,id,seq,writer,parent,kind,reference,payload,projection,logical_size,hashes,links)
 				SELECT $3,e.id,e.seq,e.writer,e.parent,e.kind,e.reference,e.payload,e.projection,e.logical_size,e.hashes,e.links

@@ -48,7 +48,7 @@ func Open(ctx context.Context, pool *sql.DB, namespace string) (*Store, error) {
 		return nil, core.ErrInvalid
 	}
 	s := &Store{pool: pool, schema: schemaName(namespace)}
-	err := s.transaction(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	err := s.write(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", s.schema); err != nil {
 			return err
 		}
@@ -86,7 +86,7 @@ func (s *Store) Close() error { s.closed.Store(true); return nil }
 
 // Raw borrows a pgx connection for exactly one transaction. The local path
 // cannot leak through the shared pool. Explicit pg_temp last prevents shadowing.
-func (s *Store) transaction(ctx context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+func (s *Store) transaction(ctx context.Context, mode string, fn func(pgx.Tx) error) error {
 	if s.closed.Load() {
 		return core.ErrClosed
 	}
@@ -100,18 +100,18 @@ func (s *Store) transaction(ctx context.Context, opts pgx.TxOptions, fn func(pgx
 		if !ok {
 			return fmt.Errorf("%w: postgres requires pgx/v5/stdlib", core.ErrInvalid)
 		}
-		return pgx.BeginTxFunc(ctx, conn.Conn(), opts, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "SET LOCAL search_path = "+s.schema+", pg_temp"); err != nil {
-				return err
-			}
-			return fn(tx)
-		})
+		// Begin and select this transaction's namespace in one round trip.
+		begin := "BEGIN ISOLATION LEVEL " + mode + "; SET LOCAL search_path = " + s.schema + ", pg_temp"
+		return pgx.BeginTxFunc(ctx, conn.Conn(), pgx.TxOptions{BeginQuery: begin}, fn)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.ErrNotFound
 	}
 	var dbErr *pgconn.PgError
 	if errors.As(err, &dbErr) {
+		if dbErr.Code == "23505" && (dbErr.ConstraintName == "entries_pkey" || dbErr.ConstraintName == "attempts_pkey") {
+			return core.ErrCorrupt
+		}
 		switch dbErr.Code {
 		case "23505", "40001", "40P01":
 			return core.ErrConflict
@@ -123,10 +123,10 @@ func (s *Store) transaction(ctx context.Context, opts pgx.TxOptions, fn func(pgx
 }
 
 func (s *Store) read(ctx context.Context, fn func(pgx.Tx) error) error {
-	return s.transaction(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, fn)
+	return s.transaction(ctx, "REPEATABLE READ READ ONLY", fn)
 }
 func (s *Store) write(ctx context.Context, fn func(pgx.Tx) error) error {
-	return s.transaction(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+	return s.transaction(ctx, "READ COMMITTED", fn)
 }
 
 // Schema reports the physical schema for host-owned monitoring and maintenance.
