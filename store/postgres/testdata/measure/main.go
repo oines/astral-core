@@ -180,7 +180,23 @@ func main() {
 	r.measure("hot", 20, func(i int) { send(fmt.Sprintf("hot%d", i), core.User("next")) })
 	r.measure("retry", 8, func(i int) { m.fail = true; send(fmt.Sprintf("retry%d", i), core.User("retry")) })
 	check(session.Close(ctx))
-	r.measure("cold", 10, func(int) { s, err := core.OpenSession(ctx, cfg, "root"); check(err); check(s.Close(ctx)) })
+	reopen := func(int) {
+		s, err := core.OpenSession(ctx, cfg, "root")
+		check(err)
+		check(s.Close(ctx))
+	}
+	if profile := os.Getenv("ASTRAL_STORE_COLD_PROFILE"); profile != "" {
+		out, err := os.Create(profile)
+		check(err)
+		check(pprof.StartCPUProfile(out))
+		for i := range 200 {
+			reopen(i)
+		}
+		pprof.StopCPUProfile()
+		check(out.Close())
+		return
+	}
+	r.measure("cold", 10, reopen)
 	root, err := r.store.LoadState(ctx, "root")
 	check(err)
 	r.measure("fork", 8, func(i int) {
