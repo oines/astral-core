@@ -18,6 +18,8 @@ type Plan struct {
 	Entire    bool
 	Entries   map[string]bool
 	Sessions  map[string]bool
+	// Set only when materializing an immutable record's dependency list.
+	links *[]string
 }
 
 func Validate(request core.BranchDeleteRequest) error {
@@ -113,7 +115,14 @@ func (p Plan) Result() core.BranchDeleteResult {
 
 func (p Plan) References(ids ...string) error {
 	for _, id := range ids {
-		if id != "" && p.Entries[id] {
+		if id == "" {
+			continue
+		}
+		if p.links != nil {
+			*p.links = append(*p.links, id)
+			continue
+		}
+		if p.Entries[id] {
 			return fmt.Errorf("%w: surviving data references branch entry %s", core.ErrConflict, id)
 		}
 	}
@@ -214,4 +223,18 @@ func (p Plan) Attempt(attempt core.ModelAttempt) error {
 		return p.References(attempt.Outcome.EntryID)
 	}
 	return nil
+}
+
+// RecordLinks and AttemptLinks persist exactly the same dependencies checked
+// by a deletion plan. A nil Entries set cannot reject a dependency.
+func RecordLinks(record core.Record) []string {
+	links := []string{}
+	_ = (Plan{links: &links}).Record(record)
+	return links
+}
+
+func AttemptLinks(attempt core.ModelAttempt, rollout string) []string {
+	links := []string{}
+	_ = (Plan{RolloutID: rollout, links: &links}).Attempt(attempt)
+	return links
 }

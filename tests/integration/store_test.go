@@ -28,6 +28,7 @@ func storeMessage(id, parent string) astral.Entry {
 
 func TestStoreConformance(t *testing.T) {
 	factories := map[string]func(*testing.T) astral.Store{
+		"postgres": func(t *testing.T) astral.Store { return postgresStore(t, t.TempDir()) },
 		"sqlite": func(t *testing.T) astral.Store {
 			store, err := sqlite.Open(filepath.Join(t.TempDir(), "history.db"))
 			if err != nil {

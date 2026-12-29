@@ -66,7 +66,7 @@ func TestToolControlCrashWorker(t *testing.T) {
 }
 
 func TestToolControlSurvivesProcessCrash(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		for _, stage := range []string{"started", "before-control", "committed"} {
 			t.Run(backend+"/"+stage, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

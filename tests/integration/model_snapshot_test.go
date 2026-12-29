@@ -26,7 +26,7 @@ func (m preparedModel) PrepareRequest(ctx context.Context, request astral.Reques
 }
 
 func TestActualModelAttemptsSurviveReopenWithFrozenMultimodalContext(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		t.Run(backend, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()

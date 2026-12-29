@@ -83,7 +83,7 @@ func TestDetachedReopensWithoutSourceRollout(t *testing.T) {
 }
 
 func TestHistoricalToolResultForkSurvivesColdReplay(t *testing.T) {
-	for _, backend := range []string{"sqlite"} {
+	for _, backend := range durableBackends() {
 		for _, mode := range []astral.ForkMode{astral.ForkShared, astral.ForkDetached} {
 			t.Run(fmt.Sprintf("%s/%d", backend, mode), func(t *testing.T) {
 				ctx := context.Background()

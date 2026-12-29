@@ -54,7 +54,7 @@ func TestAttemptCrashWorker(t *testing.T) {
 		t.Skip("subprocess helper")
 	}
 	dir, phase := os.Getenv("ASTRAL_ATTEMPT_DIR"), os.Getenv("ASTRAL_ATTEMPT_PHASE")
-	st, closeStore := durableStore(t, "sqlite", dir)
+	st, closeStore := durableStore(t, os.Getenv("ASTRAL_ATTEMPT_BACKEND"), dir)
 	defer closeStore()
 	m := model(func(_ context.Context, _ int, _ core.Request, _ func(core.ModelEvent)) (core.Reply, error) {
 		if err := durableCount(dir, "model"); err != nil {
@@ -83,13 +83,18 @@ func TestAttemptCrashWorker(t *testing.T) {
 }
 
 func TestAttemptSIGKILLPreservesAtomicInputAndCanonicalReply(t *testing.T) {
+	for _, backend := range durableBackends() {
+		runAttemptCrash(t, backend)
+	}
+}
+func runAttemptCrash(t *testing.T, backend string) {
 	for _, phase := range []string{"before-boundary", "after-boundary", "boundary-lost-ack", "in-provider", "before-response", "after-response", "response-lost-ack", "after-failure"} {
-		t.Run(phase, func(t *testing.T) {
+		t.Run(backend+"/"+phase, func(t *testing.T) {
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAttemptCrashWorker$", "-test.v")
-			cmd.Env = append(os.Environ(), "ASTRAL_ATTEMPT_WORKER=1", "ASTRAL_ATTEMPT_DIR="+dir, "ASTRAL_ATTEMPT_PHASE="+phase)
+			cmd.Env = append(os.Environ(), "ASTRAL_ATTEMPT_WORKER=1", "ASTRAL_ATTEMPT_BACKEND="+backend, "ASTRAL_ATTEMPT_DIR="+dir, "ASTRAL_ATTEMPT_PHASE="+phase)
 			pipe, err := cmd.StdoutPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -113,7 +118,7 @@ func TestAttemptSIGKILLPreservesAtomicInputAndCanonicalReply(t *testing.T) {
 			if !reached {
 				t.Fatalf("barrier not reached: %s %s", output.String(), stderr.String())
 			}
-			st, closeStore := durableStore(t, "sqlite", dir)
+			st, closeStore := durableStore(t, backend, dir)
 			defer closeStore()
 			collectionsBeforeReopen := readCount(t, dir, "collect")
 			state, err := st.LoadState(ctx, "attempt-crash")

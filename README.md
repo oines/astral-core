@@ -2,9 +2,9 @@
 
 An embeddable Go SDK for durable agent sessions.
 
-`astral-core` 把输入接收、模型调用、工具执行、审批、历史分支和恢复集中到一个 `Session`。Host 提供模型、Store、TokenEstimator 和工具，并管理业务资源与执行所有权。Memory 与 SQLite 使用同一个执行实现。
+`astral-core` 把输入接收、模型调用、工具执行、审批、历史分支和恢复集中到一个 `Session`。Host 提供模型、Store、TokenEstimator 和工具，并管理业务资源与执行所有权。Memory、SQLite 和 [PostgreSQL](docs/postgres.md) 使用同一个执行实现。
 
-同一 Go module 包含根包 Core、`models/`、`store/{memory,sqlite}` 和 `standardtools/`。Models 实现根包的模型契约；Core 不导入具体 Provider。宿主可以直接使用 Models 完成单次或流式生成，无需 Session、Store 和 rollout；需要持久会话、工具循环、compact 与恢复时再交给 Core。两条路径共用认证、请求准备、reasoning 和响应解析能力。
+同一 Go module 包含根包 Core、`models/`、`store/{memory,sqlite,postgres}` 和 `standardtools/`。Models 实现根包的模型契约；Core 不导入具体 Provider。宿主可以直接使用 Models 完成单次或流式生成，无需 Session、Store 和 rollout；需要持久会话、工具循环、compact 与恢复时再交给 Core。两条路径共用认证、请求准备、reasoning 和响应解析能力。
 
 Models 保留了 Twilight AI 派生代码的来源、原有版权声明和 Apache-2.0 许可证，见 [NOTICE.md](NOTICE.md)、[Models 说明](models/README.md) 与 [models/LICENSE](models/LICENSE)。其他来源与适配说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
@@ -180,9 +180,9 @@ Assistant 的 `Content` 按原顺序保存 Reasoning、Text、ToolCall、多模�
 
 ## 存储与所有权
 
-当前 Core 格式为 **11**，正常运行只支持本格式。没有旧接口、旧格式读取或运行时自动升级；已有旧数据库返回 `ErrUnsupportedFormat`。SQLite 提供独立的 `InspectMigration` / `Migrate` 离线入口，由 Host 停服、备份后执行；Goose 按顺序补齐最新版内嵌的历史迁移。当前逻辑格式保持 11，SQLite 物理 schema 为 12；schema 11 通过离线步骤转换为共享大字段与事件引用，逻辑历史不变。格式 10 及更早版本不转换。见 [离线迁移契约](docs/migrations.md)。SQLite 是持久运行后端，Memory 用于临时会话；Host 可实现同一 Store 契约接入其他后端。不提供 JSONL 运行存储，Host 仍可导出 JSONL 历史。
+当前 Core 格式为 **11**，正常运行只支持本格式。没有旧接口、旧格式读取或运行时自动升级；已有旧数据库返回 `ErrUnsupportedFormat`。SQLite 提供独立的 `InspectMigration` / `Migrate` 离线入口，由 Host 停服、备份后执行；Goose 按顺序补齐最新版内嵌的历史迁移。当前逻辑格式保持 11，SQLite 物理 schema 为 12；schema 11 通过离线步骤转换为共享大字段与事件引用，逻辑历史不变。格式 10 及更早版本不转换。见 [离线迁移契约](docs/migrations.md)。SQLite 和 PostgreSQL 支持持久会话，Memory 用于临时会话。Host 可实现同一 Store 契约接入其他后端。不提供 JSONL 运行存储，Host 仍可导出 JSONL 历史。
 
-历史树通过 ParentID 表达分支，Session 持有执行游标、待办和当前未完成 Attempt；三者具有独立身份。普通读取只分页加载所选祖先路径的有效上下文及必要引用，内存不随归档历史总长度增长。Shared Fork 共享祖先节点，Detached Fork 分页复制所选祖先路径后原子发布；两种 Fork 都不继承父 Session 的 Attempt，消息、摘要和用量元数据不依赖父执行记录才能读取。
+历史树通过 ParentID 表达分支，Session 持有执行游标、待办和当前未完成 Attempt；三者具有独立身份。普通读取只分页加载所选祖先路径的有效上下文及必要引用，内存不随归档历史总长度增长。Shared Fork 共享祖先节点，Detached Fork 复制所选祖先路径后原子发布；两种 Fork 都不继承父 Session 的 Attempt，消息、摘要和用量元数据不依赖父执行记录才能读取。
 
 Host 对每个 Session ID 保留一个活动句柄，并保证进程间执行所有权。Store 的 CAS 不能撤销已发生的外部副作用。Close 取消并等待 Session 的执行、维护与 Fork，释放缓存；Model、Store 和工具环境仍由 Host 关闭。Fork 复制或共享历史，不复制工作文件或活动进程。
 
